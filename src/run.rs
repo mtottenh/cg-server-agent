@@ -17,6 +17,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
 use crate::rcon;
+use crate::svpass;
 use crate::update::{self, Event, SentThisConnection, Updater};
 
 /// Makes a running server re-read the MatchZy config after `repair-config`
@@ -36,12 +37,24 @@ pub struct RunConfig {
     pub dev_server_id: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct CommandFrame {
     id: String,
     cmd: String,
     #[serde(default)]
     args: Option<serde_json::Value>,
+}
+
+/// Never the args: they carry the match password (`set_password`) and the
+/// portal's download tokens (`load_match`, `load_backup`).
+impl std::fmt::Debug for CommandFrame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CommandFrame")
+            .field("id", &self.id)
+            .field("cmd", &self.cmd)
+            .field("args", &self.args.as_ref().map(|_| "[redacted]"))
+            .finish()
+    }
 }
 
 pub async fn run(config: RunConfig) -> Result<()> {
@@ -330,6 +343,7 @@ async fn status_frame(config: &RunConfig) -> serde_json::Value {
                 "rcon_ok": true,
                 "get5_status": status,
                 "status_output": status_output,
+                "sv_password_sha256": live_password_fingerprint(config).await,
             })
         }
         Err(e) => {
@@ -338,9 +352,45 @@ async fn status_frame(config: &RunConfig) -> serde_json::Value {
                 "type": "heartbeat",
                 "agent_version": env!("CARGO_PKG_VERSION"),
                 "rcon_ok": false,
+                "sv_password_sha256": null,
             })
         }
     }
+}
+
+/// `sha256(live sv_password)`, lowercase hex; `None` when RCON failed or
+/// the answer could not be read. Neither the value nor the hash is logged.
+async fn live_password_fingerprint(config: &RunConfig) -> Option<String> {
+    rcon::exec(&config.rcon_addr, &config.rcon_password, "sv_password")
+        .await
+        .ok()
+        .and_then(|output| svpass::fingerprint(&output))
+}
+
+/// `set_password`: the only way the portal can change `sv_password` (`exec`
+/// keeps refusing it). Applies the value, reads it back and says whether the
+/// server now has it — `verified: null` when the read-back could not be
+/// parsed. Errors never echo the value.
+async fn set_password(config: &RunConfig, args: Option<&serde_json::Value>) -> Result<String> {
+    let password = args
+        .and_then(|a| a.get("password"))
+        .and_then(serde_json::Value::as_str)
+        .context("set_password requires args.password (a string)")?;
+    anyhow::ensure!(
+        svpass::valid(password),
+        "refused: the password must be 1-64 characters from A-Z, a-z, 0-9, '_' and '-'"
+    );
+    rcon::exec(
+        &config.rcon_addr,
+        &config.rcon_password,
+        &format!("sv_password \"{password}\""),
+    )
+    .await
+    .context("could not apply sv_password")?;
+    let verified = live_password_fingerprint(config)
+        .await
+        .map(|live| live == svpass::sha256_hex(password));
+    Ok(json!({ "applied": true, "verified": verified }).to_string())
 }
 
 fn truncate_chars(s: &str, max: usize) -> String {
@@ -410,7 +460,7 @@ pub fn exec_refusal(command: &str) -> Option<String> {
     None
 }
 
-fn extract_json(output: &str) -> Option<serde_json::Value> {
+pub(crate) fn extract_json(output: &str) -> Option<serde_json::Value> {
     let start = output.find('{')?;
     let end = output.rfind('}')?;
     serde_json::from_str(&output[start..=end]).ok()
@@ -452,15 +502,27 @@ async fn handle_frame(
         | "update_start"
         | "update_status"
         | "update_ack"
-        | "set_matchzy_overrides") => c,
+        | "set_matchzy_overrides"
+        | "set_password") => c,
         _ => "unknown",
     }
     .to_owned();
     let start = std::time::Instant::now();
     let result = execute_command(config, updater, frame).await;
+    let elapsed = start.elapsed();
     metrics::histogram!("agent_rcon_duration_seconds", "command" => command.clone())
-        .record(start.elapsed().as_secs_f64());
+        .record(elapsed.as_secs_f64());
     let outcome = if result.is_ok() { "ok" } else { "error" };
+    // One line per command, whatever it was. Never args or output: they
+    // carry the match password and the portal's download tokens. Our own
+    // error messages do not echo either.
+    let duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    match &result {
+        Ok(_) => tracing::info!(cmd = %command, outcome, duration_ms, "command finished"),
+        Err(e) => {
+            tracing::info!(cmd = %command, outcome, duration_ms, error = %e, "command finished");
+        }
+    }
     metrics::counter!(
         "agent_rcon_commands_total",
         "command" => command,
@@ -550,6 +612,10 @@ async fn execute_command(
         "update_check" | "update_start" | "update_status" | "update_ack" | "set_matchzy_overrides"
     ) {
         return execute_update_command(updater, &frame).await;
+    }
+    if frame.cmd == "set_password" {
+        tracing::info!(cmd = %frame.cmd, "executing");
+        return set_password(config, frame.args.as_ref()).await;
     }
     let command = match frame.cmd.as_str() {
         "load_match" => {
@@ -711,6 +777,158 @@ mod tests {
         assert!(exec_refusal("mp_warmuptime 60; rcon_password x").is_some());
         assert!(exec_refusal("status\r").is_some());
         assert!(exec_refusal("   ").is_some());
+    }
+
+    #[test]
+    fn command_frame_debug_never_shows_args() {
+        let frame: CommandFrame = serde_json::from_str(
+            r#"{"id":"1","cmd":"set_password","args":{"password":"hunter2secret"}}"#,
+        )
+        .unwrap();
+        let shown = format!("{frame:?}");
+        assert!(!shown.contains("hunter2secret"), "{shown}");
+        assert!(shown.contains("set_password"));
+    }
+
+    fn config_for(rcon_addr: String) -> RunConfig {
+        RunConfig {
+            portal_url: String::new(),
+            cert_path: None,
+            key_path: None,
+            ca_path: None,
+            rcon_addr,
+            rcon_password: "rcon".into(),
+            heartbeat_secs: 30,
+            dev_server_id: None,
+        }
+    }
+
+    /// A one-cvar CS2: answers `sv_password` the way `reply` says, takes
+    /// `sv_password "<v>"` (when `sticks`), and the agent's end marker.
+    /// Returns its address and the commands it saw.
+    async fn fake_rcon(
+        reply: fn(&str) -> String,
+        sticks: bool,
+    ) -> (String, Arc<std::sync::Mutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let value = Arc::new(std::sync::Mutex::new("box-default".to_string()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    return;
+                };
+                let log = log.clone();
+                let value = value.clone();
+                tokio::spawn(async move {
+                    async fn send(s: &mut tokio::net::TcpStream, id: i32, t: i32, body: &str) {
+                        let mut buf = Vec::new();
+                        buf.extend_from_slice(&((10 + body.len()) as i32).to_le_bytes());
+                        buf.extend_from_slice(&id.to_le_bytes());
+                        buf.extend_from_slice(&t.to_le_bytes());
+                        buf.extend_from_slice(body.as_bytes());
+                        buf.extend_from_slice(&[0, 0]);
+                        s.write_all(&buf).await.unwrap();
+                    }
+                    loop {
+                        let mut size = [0u8; 4];
+                        if s.read_exact(&mut size).await.is_err() {
+                            return;
+                        }
+                        let mut p = vec![0u8; i32::from_le_bytes(size) as usize];
+                        s.read_exact(&mut p).await.unwrap();
+                        let id = i32::from_le_bytes(p[0..4].try_into().unwrap());
+                        let t = i32::from_le_bytes(p[4..8].try_into().unwrap());
+                        let body = String::from_utf8_lossy(&p[8..p.len() - 2]).to_string();
+                        if t == 3 {
+                            send(&mut s, id, 2, "").await;
+                            continue;
+                        }
+                        let out = if body.starts_with("cgm_end_") {
+                            format!("Unknown command '{body}'!")
+                        } else if body == "sv_password" {
+                            reply(&value.lock().unwrap())
+                        } else if let Some(v) = body.strip_prefix("sv_password ") {
+                            if sticks {
+                                *value.lock().unwrap() = v.trim_matches('"').to_string();
+                            }
+                            String::new()
+                        } else {
+                            String::new()
+                        };
+                        if !body.starts_with("cgm_end_") {
+                            log.lock().unwrap().push(body);
+                        }
+                        send(&mut s, id, 0, &out).await;
+                    }
+                });
+            }
+        });
+        (addr, seen)
+    }
+
+    #[tokio::test]
+    async fn set_password_applies_and_verifies() {
+        let (addr, seen) =
+            fake_rcon(|v| format!("\"sv_password\" = \"{v}\" ( def. \"\" )"), true).await;
+        let config = config_for(addr);
+        let out = set_password(&config, Some(&json!({"password": "x9k2m4p7q1"})))
+            .await
+            .unwrap();
+        assert_eq!(out, r#"{"applied":true,"verified":true}"#);
+        let seen = seen.lock().unwrap().clone();
+        assert!(
+            seen.contains(&"sv_password \"x9k2m4p7q1\"".to_string()),
+            "{seen:?}"
+        );
+        assert_eq!(seen.last().unwrap(), "sv_password");
+        // The heartbeat fingerprint follows the live value.
+        assert_eq!(
+            live_password_fingerprint(&config).await,
+            Some(svpass::sha256_hex("x9k2m4p7q1"))
+        );
+    }
+
+    #[tokio::test]
+    async fn set_password_reports_a_value_that_did_not_stick() {
+        let (addr, _) = fake_rcon(|v| format!("sv_password = {v}"), false).await;
+        let out = set_password(&config_for(addr), Some(&json!({"password": "abc"})))
+            .await
+            .unwrap();
+        assert_eq!(out, r#"{"applied":true,"verified":false}"#);
+    }
+
+    #[tokio::test]
+    async fn set_password_with_an_unreadable_read_back_is_unverified() {
+        let (addr, _) = fake_rcon(|_| "something else entirely".to_string(), true).await;
+        let config = config_for(addr);
+        let out = set_password(&config, Some(&json!({"password": "abc"})))
+            .await
+            .unwrap();
+        assert_eq!(out, r#"{"applied":true,"verified":null}"#);
+        assert_eq!(live_password_fingerprint(&config).await, None);
+    }
+
+    #[tokio::test]
+    async fn set_password_refuses_without_echoing_or_touching_rcon() {
+        // Nothing listens here: a refusal must come before any RCON.
+        let config = config_for("127.0.0.1:1".into());
+        for bad in ["evil\"; rcon_password x", "has space", "", &"a".repeat(65)] {
+            let err = set_password(&config, Some(&json!({"password": bad})))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(err.starts_with("refused:"), "{err}");
+            assert!(bad.is_empty() || !err.contains(bad), "{err}");
+        }
+        for args in [None, Some(json!({})), Some(json!({"password": 5}))] {
+            assert!(set_password(&config, args.as_ref()).await.is_err());
+        }
+        // `exec` keeps refusing the cvar: set_password is the only path.
+        assert!(exec_refusal("sv_password abc").is_some());
     }
 
     #[test]

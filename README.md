@@ -220,9 +220,9 @@ Tests: `tests/helper/run.sh` (fake game tree + fake LinuxGSM; no root).
 
 ## Protocol
 
-JSON text frames over the WebSocket. Everything added in 0.3.0 is additive:
-a portal that predates it ignores the new heartbeat fields and frame types,
-and never sends the new commands.
+JSON text frames over the WebSocket. Everything added in 0.3.0 and 0.4.0 is
+additive: a portal that predates it ignores the new heartbeat fields and
+frame types, and never sends the new commands.
 
 ### Portal → agent: commands
 
@@ -242,6 +242,7 @@ and never sends the new commands.
 | `update_status` | — | JSON, below |
 | `update_ack` | `{job_id}` | JSON, below |
 | `set_matchzy_overrides` | `{overrides: {cvar: value}}` | JSON, below |
+| `set_password` (0.4.0+) | `{password}` | JSON, below |
 
 `exec` runs one console command per frame. The agent refuses, with
 `{ok: false, error: "refused: …"}`, anything containing `;` or control
@@ -251,7 +252,32 @@ characters, and any command whose verb is portal-owned (`rcon_password`,
 `logaddress_*`, `sv_downloadurl`, `host_writeconfig`), could hide another
 command (`alias`, `exec`), or would end the process (`quit`, `exit`,
 `_restart`, `killserver`, `crash`). The portal applies the same rule first;
-this copy is defence in depth.
+this copy is defence in depth. `sv_password` stays refused here:
+`set_password` is the only way to change it.
+
+Every command logs one INFO line when it completes (`cmd`, `outcome`
+`ok`/`error`, `duration_ms`, and the error message on failure). Command
+arguments and outputs are never logged — they carry the match password
+(`set_password`) and the portal's download tokens (`load_match`,
+`load_backup`).
+
+#### `set_password` (0.4.0+)
+
+`args.password` must match `^[A-Za-z0-9_-]{1,64}$` (the portal mints 10
+lowercase alphanumerics); anything else fails with
+`refused: the password must be 1-64 characters from A-Z, a-z, 0-9, '_' and '-'`
+before RCON is touched — the error never echoes the value. The agent runs
+`sv_password "<password>"` over its local RCON, reads `sv_password` back and
+compares SHA-256 fingerprints. Output (a JSON document encoded as a string):
+
+```json
+{"applied": true, "verified": true}
+```
+
+`verified` is `false` when the server reports a different value, `null` when
+the read-back could not be parsed (see `sv_password_sha256` below for what
+is parsed) or RCON failed on it. If applying it fails the command fails
+(`ok: false`, `could not apply sv_password: …`).
 
 #### Update commands (0.3.0+)
 
@@ -339,7 +365,8 @@ Every 30 s:
   "demo_upload_wired": true,
   "overrides_applied": null,
   "reload_pending": false,
-  "update_job": {"job_id": "…", "operation": "mods", "phase": "verify", "status": "running"}
+  "update_job": {"job_id": "…", "operation": "mods", "phase": "verify", "status": "running"},
+  "sv_password_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 }
 ```
 
@@ -372,6 +399,21 @@ Every 30 s:
 - `update_job` (0.3.0+) — the operation in flight, or `null`. `phase` is
   `starting` between the agent starting the unit and the helper's first
   state write. `status` is always `running` here.
+- `sv_password_sha256` (0.4.0+) — lowercase hex SHA-256 of the live
+  `sv_password`, read over RCON (`sv_password`, after `get5_status`) on
+  every heartbeat, so the portal can check it against the password it gave
+  the players without the value crossing the channel. An empty value is a
+  real state (the server is open) and hashes as `""`
+  (`e3b0c442…b855`). `null` when RCON failed or the answer could not be
+  parsed — never a guess. Accepted answers: the first line starting with
+  `sv_password` or `"sv_password"` followed by `=`, then a quoted value
+  (`"abc"`, possibly `""`), an unquoted word (`abc`), or nothing; anything
+  after the value (` ( def. "" )`, flags, help lines) is ignored. A masked
+  value (`***PROTECTED***`) is `null`. **CS2's exact output for this has not
+  been checked on a real server yet** — verify it on a non-live host
+  (`rcon sv_password` → is the field the hash of the value you set?) before
+  relying on the portal's mismatch alarm. The value and its hash are never
+  logged.
 
 ### Agent → portal: update frames (0.3.0+)
 

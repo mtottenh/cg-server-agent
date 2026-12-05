@@ -10,6 +10,7 @@
 mod enroll;
 mod rcon;
 mod run;
+mod svpass;
 mod tls;
 mod update;
 

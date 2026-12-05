@@ -27,7 +27,8 @@ PrivateTmp=yes
 # overrides, written atomically, so the directory must be writable). The
 # agent already owns everything in here.
 ReadWritePaths=-/etc/portal/agent
-# request.json for the update helper; its state.json is read from here too.
+# request.json and match-state.json (read by the helper's match guard) for
+# the update helper; its state.json is read from here too.
 # (/var/lib/portal-gs-update is only read, which ProtectSystem allows.)
 ReadWritePaths=-/run/portal-gs-update
 # /var/lib/portal-server-agent: which update results the portal has

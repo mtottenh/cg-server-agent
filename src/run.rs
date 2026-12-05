@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+use crate::match_state::{self, MatchStateFile};
 use crate::rcon;
 use crate::svpass;
 use crate::update::{self, Event, SentThisConnection, Updater};
@@ -67,10 +68,20 @@ pub async fn run(config: RunConfig) -> Result<()> {
         config.rcon_addr.clone(),
         config.rcon_password.clone(),
     ));
+    // What the update helper checks before a cron/manual run stops the
+    // server: kept fresh whether or not the portal is reachable.
+    let match_state = Arc::new(MatchStateFile::new(
+        update::Paths::default().run_dir.join("match-state.json"),
+    ));
+    tokio::spawn(match_state::keep_fresh(
+        match_state.clone(),
+        config.rcon_addr.clone(),
+        config.rcon_password.clone(),
+    ));
 
     let mut backoff_secs = 1u64;
     loop {
-        match connect_and_serve(&config, &updater, &mut events).await {
+        match connect_and_serve(&config, &updater, &match_state, &mut events).await {
             Ok(()) => {
                 tracing::info!("connection closed by portal; reconnecting");
                 backoff_secs = 1;
@@ -185,6 +196,7 @@ where
 async fn connect_and_serve(
     config: &RunConfig,
     updater: &Updater,
+    match_state: &MatchStateFile,
     events: &mut mpsc::Receiver<Event>,
 ) -> Result<()> {
     let mut request = config
@@ -259,7 +271,7 @@ async fn connect_and_serve(
                 }
             }
             _ = heartbeat.tick() => {
-                let frame = heartbeat_frame(config, updater).await;
+                let frame = heartbeat_frame(config, updater, match_state).await;
                 if sink.send(Message::Text(frame.to_string().into())).await.is_err() {
                     return Ok(());
                 }
@@ -292,8 +304,12 @@ async fn connect_and_serve(
 /// every heartbeat.
 const STATUS_OUTPUT_MAX: usize = 8 * 1024;
 
-async fn heartbeat_frame(config: &RunConfig, updater: &Updater) -> serde_json::Value {
-    let mut frame = status_frame(config).await;
+async fn heartbeat_frame(
+    config: &RunConfig,
+    updater: &Updater,
+    match_state: &MatchStateFile,
+) -> serde_json::Value {
+    let mut frame = status_frame(config, match_state).await;
     let now = Instant::now();
     // What the helper last found in the MatchZy config file.
     let health = updater.config_health();
@@ -324,7 +340,7 @@ async fn heartbeat_frame(config: &RunConfig, updater: &Updater) -> serde_json::V
     frame
 }
 
-async fn status_frame(config: &RunConfig) -> serde_json::Value {
+async fn status_frame(config: &RunConfig, match_state: &MatchStateFile) -> serde_json::Value {
     match rcon::exec(&config.rcon_addr, &config.rcon_password, "get5_status").await {
         Ok(output) => {
             // get5_status prints a single JSON object; tolerate surrounding
@@ -337,6 +353,7 @@ async fn status_frame(config: &RunConfig) -> serde_json::Value {
                 .await
                 .ok()
                 .map(|o| truncate_chars(&o, STATUS_OUTPUT_MAX));
+            match_state.record(true, status.as_ref(), status_output.as_deref());
             json!({
                 "type": "heartbeat",
                 "agent_version": env!("CARGO_PKG_VERSION"),
@@ -348,6 +365,7 @@ async fn status_frame(config: &RunConfig) -> serde_json::Value {
         }
         Err(e) => {
             tracing::warn!(error = %e, "rcon unreachable");
+            match_state.record(false, None, None);
             json!({
                 "type": "heartbeat",
                 "agent_version": env!("CARGO_PKG_VERSION"),

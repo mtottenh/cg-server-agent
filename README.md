@@ -102,7 +102,60 @@ sudo portal-gs-update mods           # Metamod / CounterStrikeSharp / MatchZy, w
 sudo portal-gs-update all            # lgsm, then game and mods with one restart
 sudo portal-gs-update repair-config  # re-assert the managed MatchZy config blocks; no restart
 sudo portal-gs-update verify-config  # are those blocks in place? writes config.json; changes nothing
+sudo portal-gs-update --force game   # skip the match guard (below) — you checked nobody is playing
 ```
+
+**Match guard (0.4.0+).** Run from cron or by hand, the operations that can
+stop or restart CS2 — `game` (LinuxGSM's `update` restarts the server when
+there is a new build, and the helper restarts it again to load the plugins),
+`mods` and `all` — first check that no match is on. `check`, `lgsm`
+(updates LinuxGSM's own scripts only), `repair-config` and `verify-config`
+never stop the server and are not guarded.
+
+The helper has no RCON. The agent, which asks MatchZy on every heartbeat
+anyway, writes what it saw to `/run/portal-gs-update/match-state.json`:
+
+```json
+{"written_at": 1764979200, "rcon_ok": true, "gamestate": "none", "humans": 0}
+```
+
+on every heartbeat and, when no heartbeat has done so for 45 s (the portal
+is unreachable), on its own every 30 s. `gamestate` is `get5_status`'s
+(`null` when MatchZy did not answer), `humans` the `players : N humans`
+count from CS2's `status` (`null` if that line is missing). The helper
+reads it as the agent user, like `request.json`, and decides:
+
+- **idle** — fresh, `rcon_ok`, `gamestate` is `none` (the same rule as the
+  agent's own config reload) and `humans` is 0 or unknown: proceed;
+- **busy** — any other `gamestate` (a match is loaded: warmup, knife, live,
+  paused, …) or `humans` > 0: exit **75** with one line
+  (`match guard: not running game: a match is loaded (MatchZy gamestate 'live', 12s ago); nothing was touched …`),
+  before anything is stopped, downloaded or written — no `state.json`, no
+  job result. Cron simply tries again the next night;
+- **unknown** — no file, unreadable, not written in the last **180 s** (six
+  agent writes missed: the agent is not running or is older than 0.4.0), a
+  timestamp more than 60 s in the future, RCON down, or MatchZy not
+  answering: treated as busy (exit 75).
+
+`--force` proceeds anyway, for unknown and busy alike, and says so in the
+log. (It is unrelated to `GS_UPDATE_FORCE=1`, which makes `game`/`all` use
+LinuxGSM's `force-update`.) Jobs the agent starts (`--unit`) are not
+guarded by the helper: the portal gates those before it sends
+`update_start` (live or imminent reservation, humans connected, with an
+admin override), and the helper does not second-guess that.
+
+**Re-enabling the nightly cron.** The match guard is what makes the nightly
+run safe during a match. Once the host runs agent ≥ 0.4.0 (check that
+`/run/portal-gs-update/match-state.json` exists and is being rewritten),
+restore this line in root's crontab (`sudo crontab -e`):
+
+```
+0 1 * * * /usr/sbin/portal-gs-update game
+```
+
+A night with a match on (or no fresh reading from the agent) logs the
+refusal to the journal (`journalctl -t portal-gs-update`) and exits 75;
+nothing else happens.
 
 **Opting in.** The helper does nothing until `/etc/portal/gs-update.conf`
 exists (see `/etc/portal/gs-update.conf.example`; configuration management
@@ -172,8 +225,8 @@ should be looked at once at deploy time (`systemd-cgls` after a `mods`
 run). The nightly cron has always started the server the same way
 (`su - cs2server -c …`), from a root process whose session ends.
 
-**Run by hand or from cron** it is `portal-gs-update <operation>`. Only the
-unit passes `--unit`, which is what makes the helper look at the agent's
+**Run by hand or from cron** it is `portal-gs-update [--force] <operation>`.
+Only the unit passes `--unit`, which is what makes the helper look at the agent's
 `request.json`; a manual or cron run never adopts a job id the agent wrote
 for a unit start that did not happen.
 
@@ -191,6 +244,7 @@ survives an agent restart or upgrade and a dropped connection.
 | `/etc/portal/gs-update.conf` | config management | where LinuxGSM lives; presence = opted in |
 | `/run/portal-gs-update/state.json` | helper | the current/last operation, rewritten at every phase |
 | `/run/portal-gs-update/config.json` | helper | `{checked_at, demo_upload_wired, overrides_applied, reason}` — the managed blocks as found in the MatchZy config |
+| `/run/portal-gs-update/match-state.json` | agent | `{written_at, rcon_ok, gamestate, humans}` — what the match guard reads; rewritten about every 30 s |
 | `/run/portal-gs-update/request.json` | agent | `{job_id, operation, trigger, created_at}` for the unit about to start; honoured only by `--unit`, only for 60 s |
 | `/run/portal-gs-update/lock` | helper | one operation at a time (a second one exits 75) |
 | `/var/lib/portal-gs-update/check.json` | helper | last `check` |
@@ -201,8 +255,9 @@ survives an agent restart or upgrade and a dropped connection.
 | `/etc/portal/agent/matchzy_overrides.cfg` | agent | portal-managed MatchZy overrides |
 
 Helper exit codes: 0 succeeded, 1 failed, 3 rolled back, 64 bad usage,
-65 bad `request.json`, 69 missing dependency, 75 another operation still
-holds the lock (after 30 s for a job; at once for `verify-config`), 78 not
+65 bad `request.json`, 69 missing dependency, 75 busy: another operation
+still holds the lock (after 30 s for a job; at once for `verify-config`),
+or the match guard refused (cron/manual `game`, `mods`, `all`), 78 not
 configured, 143 stopped by SIGTERM (after recovery). Full output goes to
 the journal (`journalctl -t portal-gs-update`). Lines mentioning
 `matchzy_demo_upload_header_value`, `rcon_password`, `sv_password`,

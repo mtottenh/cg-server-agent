@@ -157,6 +157,16 @@ EOF
     echo '{"tag_name": "v1.0.380"}' >"$T/api/repos/roflmuffin/CounterStrikeSharp/releases/latest"
     echo '{"tag_name": "0.9.3"}' >"$T/api/repos/shobhit-pathak/MatchZy/releases/latest"
     echo 'mmsource-2.0.0-git1491-linux.tar.gz' >"$T/mms-latest"
+    # The agent saw an idle server a moment ago: the match guard lets
+    # cron/manual game, mods and all runs through.
+    match_state none 0
+}
+
+match_state() { # match_state <gamestate|null> <humans|null> [age s] [rcon_ok] — as the agent writes it
+    local gs=$1
+    [ "$gs" = null ] || gs="\"$gs\""
+    printf '{"written_at": %s, "rcon_ok": %s, "gamestate": %s, "humans": %s}\n' \
+        "$(($(date +%s) - ${3:-5}))" "${4:-true}" "$gs" "$2" >"$RUN/match-state.json"
 }
 
 helper() { # helper <op> — sets RC, output in $OUT
@@ -1428,6 +1438,129 @@ test_half_demo_block_followed_by_the_overrides_block() {
     cfg_eq .demo_upload_wired true
     cfg_eq .overrides_applied true
     hasnt "$RUN/state.json" OLD-STALE-TOKEN
+}
+
+# --- match guard -------------------------------------------------------------
+
+# A nightly `game` during a match: nothing runs, nothing is written.
+test_match_guard_refuses_game_during_a_match() {
+    echo 2000 >"$FAKE/remote_build"
+    match_state live 10
+    helper game
+    eq "exit status" 75 "$RC"
+    eq "calls" '' "$(calls)"
+    [ ! -e "$RUN/state.json" ] || bad "a refused run wrote state.json"
+    [ ! -e "$STATE/last-job.json" ] || bad "a refused run wrote last-job.json"
+    has "$OUT" "match guard: not running game: a match is loaded (MatchZy gamestate 'live'"
+    eq "output lines" 1 "$(wc -l <"$OUT")"
+    eq "running" running "$(cat "$FAKE/running")"
+}
+
+# Any gamestate but `none` is a match (warmup, knife, paused, going live...).
+test_match_guard_refuses_mods_and_all_for_any_loaded_match() {
+    local op
+    for op in mods all; do
+        match_state warmup 0
+        helper "$op"
+        eq "$op exit status" 75 "$RC"
+    done
+    eq "calls" '' "$(calls)"
+    eq "matchzy" 0.9.2 "$(cat "$CSGO/addons/matchzy/VERSION")"
+}
+
+test_match_guard_refuses_while_humans_are_connected() {
+    match_state none 3
+    helper mods
+    eq "exit status" 75 "$RC"
+    eq "calls" '' "$(calls)"
+    has "$OUT" "3 human player(s) connected"
+}
+
+test_match_guard_lets_an_idle_server_update() {
+    echo 2000 >"$FAKE/remote_build"
+    match_state none 0
+    helper game
+    eq "exit status" 0 "$RC"
+    eq "calls" 'update,restart,' "$(calls)"
+    has "$OUT" "match guard: no match loaded and no humans connected"
+    st_eq .status succeeded
+}
+
+# No humans line in `status` (humans null) does not block an idle MatchZy.
+test_match_guard_unknown_humans_do_not_block() {
+    match_state none null
+    helper game
+    eq "exit status" 0 "$RC"
+}
+
+# No fresh reading from the agent is "unknown": refused unless --force.
+test_match_guard_refuses_on_unknown_state() {
+    local why
+    for why in missing stale future rcon_down no_gamestate garbage link; do
+        case $why in
+            missing) rm -f "$RUN/match-state.json" ;;
+            stale) match_state none 0 1000 ;;
+            future) match_state none 0 -600 ;;
+            rcon_down) match_state null null 5 false ;;
+            no_gamestate) match_state null 0 ;;
+            garbage) echo 'not json' >"$RUN/match-state.json" ;;
+            link)
+                match_state none 0
+                mv "$RUN/match-state.json" "$T/elsewhere.json"
+                ln -s "$T/elsewhere.json" "$RUN/match-state.json"
+                ;;
+        esac
+        helper game
+        eq "$why: exit status" 75 "$RC"
+        has "$OUT" "match guard: not running game"
+    done
+    eq "calls" '' "$(calls)"
+    [ ! -e "$RUN/state.json" ] || bad "a refused run wrote state.json"
+}
+
+test_match_guard_force_overrides_unknown_and_busy() {
+    echo 2000 >"$FAKE/remote_build"
+    rm -f "$RUN/match-state.json"
+    helper --force game
+    eq "unknown: exit status" 0 "$RC"
+    has "$OUT" "proceeding anyway (--force)"
+    eq "calls" 'update,restart,' "$(calls)"
+    : >"$FAKE/calls"
+    match_state live 10
+    helper --force mods
+    eq "busy: exit status" 0 "$RC"
+    has "$OUT" "proceeding anyway (--force)"
+    eq "matchzy" 0.9.3 "$(cat "$CSGO/addons/matchzy/VERSION")"
+}
+
+# Agent-started jobs are gated by the portal (with its own override); the
+# helper does not second-guess them.
+test_match_guard_leaves_unit_jobs_to_the_portal() {
+    match_state live 10
+    helper --unit game
+    eq "exit status" 0 "$RC"
+    hasnt "$OUT" "match guard"
+}
+
+# Operations that never stop the server are not guarded.
+test_match_guard_skips_operations_that_do_not_restart() {
+    local op
+    match_state live 10
+    for op in check lgsm repair-config verify-config; do
+        helper "$op"
+        eq "$op exit status" 0 "$RC"
+    done
+    hasnt "$OUT" "match guard"
+    case $(calls) in *stop* | *restart* | *start*) bad "the server was touched: $(calls)" ;; esac
+}
+
+test_force_flag_is_parsed_strictly() {
+    helper --force
+    eq "bare --force" 64 "$RC"
+    helper --bogus game
+    eq "unknown flag" 64 "$RC"
+    helper --force --unit game
+    eq "both flags" 0 "$RC"
 }
 
 # --- runner ------------------------------------------------------------------

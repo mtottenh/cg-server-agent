@@ -747,14 +747,16 @@ async fn execute_command(
         other => anyhow::bail!("unknown command: {other}"),
     };
 
-    tracing::info!(cmd = %frame.cmd, "executing");
-    let output = rcon::exec(&config.rcon_addr, &config.rcon_password, &command).await?;
-    // A match is on from now: the update helper's match guard must see it
-    // before the next heartbeat would tell it.
+    // A match may be on from now: the update helper's match guard must see
+    // it before the next heartbeat would tell it. Marked before the command,
+    // and kept whatever RCON answers — a reply that timed out may still have
+    // loaded the match. (A load that did not happen costs at most the 60 s
+    // hold.)
     if matches!(frame.cmd.as_str(), "load_match" | "load_backup") {
         match_state.loading();
     }
-    Ok(output)
+    tracing::info!(cmd = %frame.cmd, "executing");
+    rcon::exec(&config.rcon_addr, &config.rcon_password, &command).await
 }
 
 #[cfg(test)]
@@ -947,6 +949,45 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(dir.join("match-state.json")).unwrap())
                 .unwrap();
         assert_eq!(doc["gamestate"], "loading");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_load_is_recorded_even_when_rcon_fails() {
+        // Nothing listens: the reply never comes, the load may still have
+        // reached a server in the real world.
+        let config = config_for("127.0.0.1:1".into());
+        let dir = std::env::temp_dir().join(format!("run-test-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nowhere = dir.join("nowhere");
+        let updater = Updater::new(update::Paths {
+            conf: nowhere.join("conf"),
+            helper: nowhere.join("helper"),
+            run_dir: nowhere.join("run"),
+            state_dir: nowhere.join("state"),
+            overrides: nowhere.join("overrides"),
+            systemctl: nowhere.join("systemctl"),
+            agent_state_dir: nowhere.join("agent"),
+            proc_dir: nowhere.join("proc"),
+        });
+        let match_state = MatchStateFile::new(dir.join("match-state.json"));
+        for cmd in ["load_match", "load_backup"] {
+            let _ = std::fs::remove_file(dir.join("match-state.json"));
+            let frame: CommandFrame = serde_json::from_str(&format!(
+                r#"{{"id":"1","cmd":"{cmd}","args":{{"url":"https://portal.example/m/1"}}}}"#
+            ))
+            .unwrap();
+            assert!(
+                execute_command(&config, &updater, &match_state, frame)
+                    .await
+                    .is_err()
+            );
+            let doc: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(dir.join("match-state.json")).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(doc["gamestate"], "loading", "{cmd}");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

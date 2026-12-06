@@ -123,7 +123,9 @@ anyway, writes what it saw to `/run/portal-gs-update/match-state.json`:
 
 on every heartbeat, on its own every 15 s whenever nothing has written it
 for 40 s (the portal is unreachable), and at once — with `gamestate`
-`"loading"` — after every successful `load_match` / `load_backup`, so a
+`"loading"` — when it sends any `load_match` / `load_backup` (before the RCON
+call, kept whatever RCON answers: a reply that timed out may still have
+loaded the match), so a
 match just loaded counts before the next heartbeat. `gamestate` is
 `get5_status`'s (`null` when MatchZy did not answer). `humans` comes from
 CS2's `status`: the `players : N humans, M bots` line (humans only), or,

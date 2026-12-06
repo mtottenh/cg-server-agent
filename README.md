@@ -102,7 +102,148 @@ sudo portal-gs-update mods           # Metamod / CounterStrikeSharp / MatchZy, w
 sudo portal-gs-update all            # lgsm, then game and mods with one restart
 sudo portal-gs-update repair-config  # re-assert the managed MatchZy config blocks; no restart
 sudo portal-gs-update verify-config  # are those blocks in place? writes config.json; changes nothing
+sudo portal-gs-update --force game   # skip the match guard (below) — you checked nobody is playing
 ```
+
+**Match guard (0.4.0+).** Run from cron or by hand, the operations that can
+stop or restart CS2 — `game` (LinuxGSM's `update` restarts the server when
+there is a new build, and the helper restarts it again to load the plugins),
+`mods` and `all` — check that no match is on before they start **and again
+immediately before every point where they would stop or restart the
+server**. `check`, `lgsm` (updates LinuxGSM's own scripts only),
+`repair-config` and `verify-config` never stop the server and are not
+guarded.
+
+The helper has no RCON. The agent, which asks MatchZy on every heartbeat
+anyway, writes what it saw to `/run/portal-gs-update/match-state.json`:
+
+```json
+{"written_at": 1764979200, "rcon_ok": true, "gamestate": "none", "humans": 0}
+```
+
+on every heartbeat, on its own every 15 s whenever nothing has written it
+for 40 s (the portal is unreachable), and at once — with `gamestate`
+`"loading"` — when it sends any `load_match` / `load_backup` (before the RCON
+call, kept whatever RCON answers: a reply that timed out may still have
+loaded the match), so a
+match just loaded counts before the next heartbeat. `gamestate` is
+`get5_status`'s (`null` when MatchZy did not answer). `humans` comes from
+CS2's `status`: the `players : N humans, M bots` line (humans only), or,
+without that line, the player rows of its table whose address is an
+`IPv4:port` (bots, GOTV/CSTV and the `[NoChan]` placeholder have none);
+`null` if neither is there. Whether CS2 counts
+GOTV/SourceTV as a bot (as CS:GO did) or a human has not been checked — see
+the verification list below. The helper reads the file as the agent user,
+like `request.json`, and decides:
+
+- **idle** — fresh, `rcon_ok`, `gamestate` is `none` (the same rule as the
+  agent's own config reload) and `humans` is 0: proceed;
+- **busy** — any other `gamestate` (a match is loaded: warmup, knife, live,
+  paused, `loading`, …) or `humans` > 0;
+- **unknown** — no file, unreadable, not written in the last **75 s** (the
+  agent is not running or is older than 0.4.0), a timestamp more than 60 s
+  in the future, RCON down, MatchZy not answering, or `humans` unknown
+  (`null`, not a number, or out of range).
+
+Busy or unknown, at the start: exit **75** with one line
+(`match guard: not running game: a match is loaded (MatchZy gamestate 'live', 12s ago); nothing was touched …`)
+before anything is stopped, downloaded or written — no `state.json`, no job
+result. Cron simply tries again the next night. Busy or unknown later, at a
+re-check: the job ends `failed` with `match guard: did not …: <reason>;
+<what that leaves behind>` and exit 75. The re-checks:
+
+- `mods` / `all`: right before `stop` — after the snapshot and, for `all`,
+  after `update-lgsm` (up to 10 minutes). Refused: the server was not
+  stopped (for `all`, LinuxGSM itself was already updated);
+- `game`: a guarded run first asks LinuxGSM `check-update` for the remote
+  build. No new build: `update` is never run. A new build (or no answer):
+  the guard is asked again, then `update` runs. Refused: the server was not
+  stopped;
+- `game`, after LinuxGSM's update. LinuxGSM stops the old process before
+  it installs a new build — whatever its exit status afterwards (warnings
+  give 3, the helper's timeout 124) — and `force-update` always restarts.
+  Whenever the update may have left the server down (a new build, a forced
+  update, or a non-zero exit), the helper first runs `start`, which does
+  nothing to a running server and is not guarded (it stops nothing):
+  - the server was down (left stopped by a failed update, or not running
+    before the run): it is started on the repaired files and the plugin
+    load is verified; nothing more is restarted. The result says
+    `the server was found stopped and was started`; if `start` fails it
+    says `the server is STOPPED`;
+  - running, new build (or forced), `gameinfo.gi` intact: LinuxGSM's
+    restart loaded the plugin stack. The helper checks the console for it
+    and does **not** restart again;
+  - running, new build (or forced), `gameinfo.gi` had lost the Metamod
+    line: the server runs without its plugins, and the helper restarts it
+    once more on the repaired file. Before that, a **fresh, well-formed**
+    reading saying MatchZy cannot answer (RCON not reachable yet, or no
+    gamestate) **with no humans reported** lets it through — no plugins, no
+    match. A missing, stale or malformed file, or humans connected, refuses;
+    if MatchZy does answer, the plugins are loaded after all and the strict
+    rule applies: gamestate `none` and no humans. Refused, the server keeps
+    running the new build **without its plugins** until someone restarts
+    it — a later run sees the same build and a repaired file and does not
+    restart it;
+  - a failed update that installed nothing, file intact, server running:
+    left alone (`failed without installing a build`).
+- `game`, when nothing restarted the server but `gameinfo.gi` had lost the
+  Metamod line (no new build; the file was stripped under a running server,
+  e.g. by a hand-run `validate`; or a failed update that installed
+  nothing): the strict rule before the restart. Refused, the server is
+  still running and the file is repaired on disk; it takes effect at the
+  server's next restart.
+
+**What is left** (documented residuals, not fixed):
+
+- LinuxGSM's `update` does its own remote-build query (SteamCMD, typically
+  30–120 s) before it stops the server, and the helper cannot look in
+  between: a match loaded in that window, after the last re-check, is still
+  interrupted. So are the few seconds between a re-check and `stop`. With
+  `GS_UPDATE_FORCE=1` there is no `check-update` step (`force-update` stops
+  the server whatever the build), only the re-check right before it.
+- `written_at` is when the agent wrote the file, not when it asked the
+  server: the reading itself can be a few seconds (RCON round-trips) older,
+  and anything that happened since is unseen for up to one write interval
+  (~55 s at most).
+- A `load_match` is recorded as `loading` at once and held for 60 s. If
+  MatchZy takes longer than that to fetch the match config, a reading of
+  `none` after the hold counts as idle until MatchZy reports the match.
+
+`--force` proceeds anyway, for unknown and busy alike, at the start and at
+every re-check, and says so in the log. (It is unrelated to
+`GS_UPDATE_FORCE=1`, which makes `game`/`all` use LinuxGSM's
+`force-update`.) Jobs the agent starts (`--unit`, honoured only when the
+helper runs inside `portal-gs-update@<op>.service`, as `/proc/self/cgroup`
+shows — environment variables like `INVOCATION_ID` can be inherited, the
+cgroup cannot, and the path is fixed: no environment variable changes it)
+are not guarded by the helper: the portal gates those before it sends `update_start` (live or imminent reservation, humans connected,
+with an admin override), and the helper does not second-guess that.
+`--unit` anywhere else (typed by hand) is a manual run: guarded, and it
+never consumes the agent's `request.json`. By design, the same holds the
+other way: root running `systemctl start portal-gs-update@game` by hand
+starts the unit like the agent does and is **not** guarded — it is the
+portal's path, and whoever does that has bypassed the portal's gate
+themselves. Use `portal-gs-update game` to get the guard.
+
+The run directory, state directory, config path, cgroup file, agent user
+and the `runuser` boundary are fixed in the shipped helper: the
+`GS_UPDATE_*` variables that move them exist only for the test harness,
+which runs a copy with `TEST_MODE` switched on (`sudo -E` cannot use them).
+Production honours only `GS_UPDATE_FORCE` and timing knobs.
+
+**Re-enabling the nightly cron.** The match guard is what makes the nightly
+run safe during a match. Once the host runs agent ≥ 0.4.0 (check that
+`/run/portal-gs-update/match-state.json` exists and is being rewritten),
+restore this line in root's crontab (`sudo crontab -e`):
+
+```
+0 1 * * * /usr/sbin/portal-gs-update game
+```
+
+A night with a match on (or no fresh reading from the agent) logs the
+refusal to the journal (`journalctl -t portal-gs-update`) and exits 75;
+nothing else happens. (A refusal at a re-check also leaves a `failed` job
+result with trigger `local`, which the portal shows as information.)
 
 **Opting in.** The helper does nothing until `/etc/portal/gs-update.conf`
 exists (see `/etc/portal/gs-update.conf.example`; configuration management
@@ -172,8 +313,8 @@ should be looked at once at deploy time (`systemd-cgls` after a `mods`
 run). The nightly cron has always started the server the same way
 (`su - cs2server -c …`), from a root process whose session ends.
 
-**Run by hand or from cron** it is `portal-gs-update <operation>`. Only the
-unit passes `--unit`, which is what makes the helper look at the agent's
+**Run by hand or from cron** it is `portal-gs-update [--force] <operation>`.
+Only the unit passes `--unit`, which is what makes the helper look at the agent's
 `request.json`; a manual or cron run never adopts a job id the agent wrote
 for a unit start that did not happen.
 
@@ -191,6 +332,7 @@ survives an agent restart or upgrade and a dropped connection.
 | `/etc/portal/gs-update.conf` | config management | where LinuxGSM lives; presence = opted in |
 | `/run/portal-gs-update/state.json` | helper | the current/last operation, rewritten at every phase |
 | `/run/portal-gs-update/config.json` | helper | `{checked_at, demo_upload_wired, overrides_applied, reason}` — the managed blocks as found in the MatchZy config |
+| `/run/portal-gs-update/match-state.json` | agent | `{written_at, rcon_ok, gamestate, humans}` — what the match guard reads; rewritten every heartbeat, at most ~55 s apart |
 | `/run/portal-gs-update/request.json` | agent | `{job_id, operation, trigger, created_at}` for the unit about to start; honoured only by `--unit`, only for 60 s |
 | `/run/portal-gs-update/lock` | helper | one operation at a time (a second one exits 75) |
 | `/var/lib/portal-gs-update/check.json` | helper | last `check` |
@@ -201,8 +343,9 @@ survives an agent restart or upgrade and a dropped connection.
 | `/etc/portal/agent/matchzy_overrides.cfg` | agent | portal-managed MatchZy overrides |
 
 Helper exit codes: 0 succeeded, 1 failed, 3 rolled back, 64 bad usage,
-65 bad `request.json`, 69 missing dependency, 75 another operation still
-holds the lock (after 30 s for a job; at once for `verify-config`), 78 not
+65 bad `request.json`, 69 missing dependency, 75 busy: another operation
+still holds the lock (after 30 s for a job; at once for `verify-config`),
+or the match guard refused (cron/manual `game`, `mods`, `all`), 78 not
 configured, 143 stopped by SIGTERM (after recovery). Full output goes to
 the journal (`journalctl -t portal-gs-update`). Lines mentioning
 `matchzy_demo_upload_header_value`, `rcon_password`, `sv_password`,
@@ -218,11 +361,48 @@ in `/run/portal-gs-update` is ever read by root.
 
 Tests: `tests/helper/run.sh` (fake game tree + fake LinuxGSM; no root).
 
+## Verification on a non-live server (0.4.0)
+
+Things the unit tests cannot settle; check them on a CS2 host that is not
+running a match before relying on the features:
+
+1. **`sv_password` over RCON.** What does `rcon sv_password` print? The
+   heartbeat's `sv_password_sha256` must equal `sha256` of a value you set
+   with `set_password` (and of `""` on an open server). If it is `null`,
+   the output shape is not one the parser knows.
+2. **A protected cvar reading back empty.** If CS2 answers a protected
+   cvar's query over RCON with an empty value instead of the real one, the
+   agent reports the hash of `""` and the portal raises a *confident false
+   mismatch* (and keeps re-applying). Set a password, read it back: the
+   value must be the one set.
+3. **The console log.** Does CS2 write RCON command output, or
+   `rcon from "…": command "sv_password …"` lines, into its console log
+   (LinuxGSM's `log/console/*-console.log`)? If it does, the 30 s
+   fingerprint read — and `set_password` itself — put the live password on
+   disk every heartbeat. Until that is resolved the fingerprint read must be
+   made configurable and switched off (it is not configurable in 0.4.0).
+4. **`set_password` takes effect at once**, and the read-back right after it
+   shows the new value.
+5. **`status` and the match guard.** Does CS2 still print the
+   `players : N humans, M bots` line (1.41 dropped `map :`)? If not, the
+   agent counts the player table instead — check that `humans` in
+   `/run/portal-gs-update/match-state.json` is right with a player and a
+   bot connected. Check whether GOTV/SourceTV counts as a bot (as in CS:GO)
+   or as a human; as a human, every server with `tv_enable 1` would look
+   busy to the guard forever.
+6. **MatchZy's idle gamestate** is `none` (the guard and the agent's config
+   reload both assume it), and `match-state.json` turns `loading` right
+   after a `load_match`.
+7. **Permissions.** The agent (as `portal-agent`) can create
+   `match-state.json` in `/run/portal-gs-update`, and `sudo portal-gs-update
+   game` reads it (it is read through `runuser -u portal-agent`; the tests
+   only cover the direct path).
+
 ## Protocol
 
-JSON text frames over the WebSocket. Everything added in 0.3.0 is additive:
-a portal that predates it ignores the new heartbeat fields and frame types,
-and never sends the new commands.
+JSON text frames over the WebSocket. Everything added in 0.3.0 and 0.4.0 is
+additive: a portal that predates it ignores the new heartbeat fields and
+frame types, and never sends the new commands.
 
 ### Portal → agent: commands
 
@@ -242,16 +422,45 @@ and never sends the new commands.
 | `update_status` | — | JSON, below |
 | `update_ack` | `{job_id}` | JSON, below |
 | `set_matchzy_overrides` | `{overrides: {cvar: value}}` | JSON, below |
+| `set_password` (0.4.0+) | `{password}` | JSON, below |
 
 `exec` runs one console command per frame. The agent refuses, with
 `{ok: false, error: "refused: …"}`, anything containing `;` or control
 characters, and any command whose verb is portal-owned (`rcon_password`,
 `sv_password`, `tv_password`, `sv_rcon_*`, `matchzy_remote_*`,
-`matchzy_demo_upload_*`, `matchzy_loadmatch*`, `matchzy_loadbackup_url`,
-`logaddress_*`, `sv_downloadurl`, `host_writeconfig`), could hide another
+`matchzy_demo_upload_*`, `matchzy_loadmatch*`, `matchzy_loadbackup*`,
+`get5_loadmatch*`, `get5_loadbackup*`, `css_restore` (0.4.0+: loading a
+match or backup goes through `load_match`/`load_backup`, which also tell
+the update helper's match guard), `logaddress_*`, `sv_downloadurl`,
+`host_writeconfig`), could hide another
 command (`alias`, `exec`), or would end the process (`quit`, `exit`,
 `_restart`, `killserver`, `crash`). The portal applies the same rule first;
-this copy is defence in depth.
+this copy is defence in depth. `sv_password` stays refused here:
+`set_password` is the only way to change it.
+
+Every command logs one INFO line when it completes (`cmd`, `outcome`
+`ok`/`error`, `duration_ms`, and the error message on failure). Command
+arguments and outputs are never logged — they carry the match password
+(`set_password`) and the portal's download tokens (`load_match`,
+`load_backup`).
+
+#### `set_password` (0.4.0+)
+
+`args.password` must match `^[A-Za-z0-9_-]{1,64}$` (the portal mints 10
+lowercase alphanumerics); anything else fails with
+`refused: the password must be 1-64 characters from A-Z, a-z, 0-9, '_' and '-'`
+before RCON is touched — the error never echoes the value. The agent runs
+`sv_password "<password>"` over its local RCON, reads `sv_password` back and
+compares SHA-256 fingerprints. Output (a JSON document encoded as a string):
+
+```json
+{"applied": true, "verified": true}
+```
+
+`verified` is `false` when the server reports a different value, `null` when
+the read-back could not be parsed (see `sv_password_sha256` below for what
+is parsed) or RCON failed on it. If applying it fails the command fails
+(`ok: false`, `could not apply sv_password: …`).
 
 #### Update commands (0.3.0+)
 
@@ -331,7 +540,7 @@ Every 30 s:
 ```json
 {
   "type": "heartbeat",
-  "agent_version": "0.3.0",
+  "agent_version": "0.4.0",
   "rcon_ok": true,
   "get5_status": { },
   "status_output": "…",
@@ -339,7 +548,8 @@ Every 30 s:
   "demo_upload_wired": true,
   "overrides_applied": null,
   "reload_pending": false,
-  "update_job": {"job_id": "…", "operation": "mods", "phase": "verify", "status": "running"}
+  "update_job": {"job_id": "…", "operation": "mods", "phase": "verify", "status": "running"},
+  "sv_password_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 }
 ```
 
@@ -372,6 +582,25 @@ Every 30 s:
 - `update_job` (0.3.0+) — the operation in flight, or `null`. `phase` is
   `starting` between the agent starting the unit and the helper's first
   state write. `status` is always `running` here.
+- `sv_password_sha256` (0.4.0+) — lowercase hex SHA-256 of the live
+  `sv_password`, read over RCON (`sv_password`, after `get5_status`) on
+  every heartbeat, so the portal can check it against the password it gave
+  the players without the value crossing the channel. An empty value is a
+  real state (the server is open) and hashes as `""`
+  (`e3b0c442…b855`). `null` when RCON failed or the answer could not be
+  parsed — never a guess. Accepted answers: the first line starting with
+  `sv_password` or `"sv_password"` followed by `=`, then a quoted value
+  (`"abc"`, possibly `""`, anything after the closing quote ignored), one
+  unquoted word (`abc`) followed by nothing or ` ( def. … )`, or nothing /
+  only ` ( def. … )` (empty). An unquoted value followed by anything else
+  (help text, a second word, flags) and a masked value (`***PROTECTED***`)
+  are `null`; later lines are ignored. **CS2's exact output for this has
+  not been checked on a real server yet** — see "Verification on a non-live
+  server" below before relying on the portal's mismatch alarm.
+  It is an unsalted hash of a low-entropy secret (10 lowercase
+  alphanumerics): it can be brute-forced, so it travels only over the mTLS
+  channel and must never be logged or persisted by either side — the agent
+  logs neither the value nor the hash.
 
 ### Agent → portal: update frames (0.3.0+)
 

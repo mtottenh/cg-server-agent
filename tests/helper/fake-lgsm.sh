@@ -16,12 +16,17 @@
 #   fake/lock_cfg         `mods-update` makes csgo/cfg read-only
 #   fake/slow_check       `check-update` takes this many seconds
 #   fake/update_rc        exit status of `update`
+#   fake/start_rc         `start` fails with this status and starts nothing
+#   fake/hook_<command>   run (as a script) before <command> does anything —
+#                         the tests use it to change the agent's match state
+#                         while a job is under way
 #   fake/orphan           `update` leaves a detached process behind (as
 #                         SteamCMD under `runuser -l` would) and one that
 #                         looks like the tmux server, then hangs
 #
 # Like LinuxGSM: `start` on a running server does nothing, and `update`
-# stops the server only when there is an update.
+# stops (and restarts) the server only when there is an update;
+# `force-update` always does.
 #                         (the helper's snapshots: a disk that lost them)
 #
 # Every call is appended to fake/calls.
@@ -36,6 +41,9 @@ manifest="$root/serverfiles/steamapps/appmanifest_730.acf"
 console="$root/log/console/cs2server-console.log"
 
 echo "$*" >>"$fake/calls"
+if [ -n "${1:-}" ] && [ -x "$fake/hook_$1" ]; then
+    "$fake/hook_$1"
+fi
 
 local_build() { sed -n -E 's/^[[:space:]]*"buildid"[[:space:]]+"([0-9]+)".*/\1/p' "$manifest"; }
 
@@ -60,6 +68,14 @@ boot() { # what CS2 prints when it starts with the files as they are now
                 "$(cat "$csgo/addons/matchzy/VERSION")" "$(cat "$csgo/addons/counterstrikesharp/VERSION")"
         fi
     } >>"$console"
+}
+
+# Like LinuxGSM: an update that changed something restarts a server that
+# was running (stop, update, start).
+restart_if_running() {
+    if [ "$(cat "$fake/running" 2>/dev/null)" = running ]; then
+        boot
+    fi
 }
 
 case ${1:-} in
@@ -98,6 +114,10 @@ case ${1:-} in
                 sed -i '/csgo\/addons\/metamod/d' "$csgo/gameinfo.gi"
             fi
             echo "Update complete"
+            restart_if_running
+        elif [ "$1" = force-update ]; then
+            echo "Forced update: reinstalled"
+            restart_if_running
         else
             echo "No update available"
         fi
@@ -134,6 +154,10 @@ case ${1:-} in
         echo stopped >"$fake/running"
         ;;
     start)
+        if [ -e "$fake/start_rc" ]; then
+            echo "Error: start failed"
+            exit "$(cat "$fake/start_rc")"
+        fi
         if [ "$(cat "$fake/running" 2>/dev/null)" = running ]; then
             echo "cs2server is already running"
         else

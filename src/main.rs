@@ -8,8 +8,10 @@
 //! update helper (docs/gameserver-lgsm-updates-design.md §6).
 
 mod enroll;
+mod match_state;
 mod rcon;
 mod run;
+mod svpass;
 mod tls;
 mod update;
 

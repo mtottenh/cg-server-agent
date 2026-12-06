@@ -11,11 +11,22 @@
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-HELPER=${HELPER:-$here/../../dist/gs-update/portal-gs-update}
+REAL_HELPER=${HELPER:-$here/../../dist/gs-update/portal-gs-update}
 FILTER=${1:-}
 TOKEN='tok_SUPERSECRET_demo_token_0123456789'
 BASE=$(mktemp -d "${TMPDIR:-/tmp}/gs-update-test.XXXXXX")
 [ "${KEEP:-0}" = 1 ] || trap 'rm -rf "$BASE"' EXIT
+
+# Production ignores the GS_UPDATE_* path/identity overrides (run directory,
+# state directory, cgroup file, runuser boundary, ...). The tests run a copy
+# with TEST_MODE switched on.
+HELPER="$BASE/portal-gs-update"
+sed 's|^readonly TEST_MODE=0$|readonly TEST_MODE=1|' "$REAL_HELPER" >"$HELPER"
+chmod +x "$HELPER"
+if cmp -s "$REAL_HELPER" "$HELPER"; then
+    echo "run.sh: could not switch on TEST_MODE in $REAL_HELPER" >&2
+    exit 1
+fi
 
 DEMO_BEGIN='// BEGIN ANSIBLE MANAGED — portal demo upload'
 DEMO_END='// END ANSIBLE MANAGED — portal demo upload'
@@ -157,6 +168,21 @@ EOF
     echo '{"tag_name": "v1.0.380"}' >"$T/api/repos/roflmuffin/CounterStrikeSharp/releases/latest"
     echo '{"tag_name": "0.9.3"}' >"$T/api/repos/shobhit-pathak/MatchZy/releases/latest"
     echo 'mmsource-2.0.0-git1491-linux.tar.gz' >"$T/mms-latest"
+    # The helper runs inside its unit (`--unit` is honoured only there).
+    unit_cgroup
+    # The agent saw an idle server a moment ago: the match guard lets
+    # cron/manual game, mods and all runs through.
+    match_state none 0
+}
+
+unit_cgroup() { echo '0::/system.slice/system-portal\x2dgs\x2dupdate.slice/portal-gs-update@game.service' >"$T/cgroup"; }
+ssh_cgroup() { echo '0::/user.slice/user-0.slice/session-4.scope' >"$T/cgroup"; }
+
+match_state() { # match_state <gamestate|null> <humans|null> [age s] [rcon_ok] — as the agent writes it
+    local gs=$1
+    [ "$gs" = null ] || gs="\"$gs\""
+    printf '{"written_at": %s, "rcon_ok": %s, "gamestate": %s, "humans": %s}\n' \
+        "$(($(date +%s) - ${3:-5}))" "${4:-true}" "$gs" "$2" >"$RUN/match-state.json"
 }
 
 helper() { # helper <op> — sets RC, output in $OUT
@@ -173,6 +199,7 @@ helper() { # helper <op> — sets RC, output in $OUT
         GS_UPDATE_VERIFY_POLL=0.2 \
         GS_UPDATE_PUMP_INTERVAL=0.05 \
         GS_UPDATE_LOCK_WAIT=1 \
+        GS_UPDATE_CGROUP_FILE="$T/cgroup" \
         ${EXTRA_ENV:+$EXTRA_ENV} \
         "$HELPER" "$@" >"$OUT" 2>&1
     RC=$?
@@ -410,7 +437,7 @@ test_game_update_repairs_crlf_gameinfo() {
     st_eq .before.cs2_build 1000
     st_eq .after.cs2_build 2000
     st_eq .load.matchzy true
-    eq "calls" 'update,restart,' "$(calls)"
+    eq "calls" 'check-update,update,start,restart,' "$(calls)"
     cmp -s "$T/gameinfo.before" "$CSGO/gameinfo.gi" || bad "gameinfo.gi should be byte-identical to the patched original (CRLF, same indent)"
     grep -q $'^\t\t\tGame\tcsgo/addons/metamod\r$' "$CSGO/gameinfo.gi" || bad "Metamod line missing or not CRLF"
     eq "non-CRLF lines" 0 "$(grep -cv $'\r$' "$CSGO/gameinfo.gi")"
@@ -419,19 +446,20 @@ test_game_update_repairs_crlf_gameinfo() {
 }
 
 test_game_update_without_change_does_not_restart() {
+    # Guarded (cron): asks for the remote build and stops there.
     helper game
     eq "exit status" 0 "$RC"
     st_eq .status succeeded
     st_eq .restarted false
     st_eq .after.cs2_build 1000
-    eq "calls" 'update,' "$(calls)"
+    eq "calls" 'check-update,' "$(calls)"
     eq "backups" 0 "$(find "$CSGO" -maxdepth 1 -name 'gameinfo.gi.bak-*' | wc -l)"
     no_secrets
 }
 
 test_game_force_update() {
     EXTRA_ENV=GS_UPDATE_FORCE=1 helper game
-    eq "calls" 'force-update,' "$(calls)"
+    eq "calls" 'force-update,start,' "$(calls)"
 }
 
 test_lgsm_update() {
@@ -668,7 +696,7 @@ test_every_job_refreshes_config_json() {
 # carries the output so far.
 test_state_is_published_while_the_job_runs() {
     echo 2 >"$FAKE/slow"
-    helper game &
+    helper --unit game &
     local bg=$! pid
     for _ in $(seq 1 50); do
         grep -q 'SteamCMD downloading' "$RUN/state.json" 2>/dev/null && break
@@ -679,7 +707,7 @@ test_state_is_published_while_the_job_runs() {
     st_eq .finished_at null
     has "$RUN/state.json" 'SteamCMD downloading'
     pid=$(st .pid)
-    tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'portal-gs-update game' \
+    tr '\0' ' ' <"/proc/$pid/cmdline" | grep -q 'portal-gs-update --unit game' \
         || bad "state pid $pid is not the helper: $(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null)"
     # A second operation is refused while it runs, and says so.
     local first_out=$OUT
@@ -796,6 +824,7 @@ helper_bg() { # like helper, but exec'd in the background: $! is the helper itse
         GS_UPDATE_LGSM_DIRECT=1 GS_UPDATE_NO_SYSLOG=1 \
         GS_UPDATE_GITHUB_API="file://$T/api" GS_UPDATE_MMS_URL="file://$T/mms-latest" \
         GS_UPDATE_VERIFY_POLL=0.2 GS_UPDATE_PUMP_INTERVAL=0.05 GS_UPDATE_LOCK_WAIT=1 \
+        GS_UPDATE_CGROUP_FILE="$T/cgroup" \
         "$HELPER" "$@" >"$OUT" 2>&1) &
 }
 wait_for_phase() { # wait_for_phase <phase> [log line] — up to 10 s
@@ -992,7 +1021,7 @@ test_sigterm_outside_a_transaction_just_fails() {
     wait "$pid"
     st_eq .status failed
     # `update` may have had the server down: it is started, nothing restored.
-    eq "calls" 'update,start,' "$(calls)"
+    eq "calls" 'check-update,update,start,' "$(calls)"
     [[ $(st .error) == *'plugin files were not touched'* ]] || bad "error: $(st .error)"
 }
 
@@ -1258,7 +1287,8 @@ test_timed_out_command_leaves_no_orphans_but_spares_tmux() {
 # L1. Interrupting an update that had nothing to do must not claim a restart.
 test_sigterm_during_a_noop_game_update_reports_no_restart() {
     echo 30 >"$FAKE/slow" # no new build: LinuxGSM never stops the server
-    helper_bg game
+    # --unit: the portal's path runs `update` even without a new build.
+    helper_bg --unit game
     local pid=$! t0=$SECONDS
     wait_for_phase game-update 'SteamCMD downloading'
     kill -TERM "$pid"
@@ -1312,7 +1342,7 @@ test_restore_failing_between_members_is_undone() {
 # L4. The phase that broke is the one reported.
 test_failed_game_update_is_reported_at_its_phase() {
     echo 3 >"$FAKE/update_rc"
-    helper game
+    helper --unit game
     eq "exit status" 1 "$RC"
     st_eq .status failed
     st_eq .failed_phase game-update
@@ -1428,6 +1458,482 @@ test_half_demo_block_followed_by_the_overrides_block() {
     cfg_eq .demo_upload_wired true
     cfg_eq .overrides_applied true
     hasnt "$RUN/state.json" OLD-STALE-TOKEN
+}
+
+# --- match guard -------------------------------------------------------------
+
+# A nightly `game` during a match: nothing runs, nothing is written.
+test_match_guard_refuses_game_during_a_match() {
+    echo 2000 >"$FAKE/remote_build"
+    match_state live 10
+    helper game
+    eq "exit status" 75 "$RC"
+    eq "calls" '' "$(calls)"
+    [ ! -e "$RUN/state.json" ] || bad "a refused run wrote state.json"
+    [ ! -e "$STATE/last-job.json" ] || bad "a refused run wrote last-job.json"
+    has "$OUT" "match guard: not running game: a match is loaded (MatchZy gamestate 'live'"
+    eq "output lines" 1 "$(wc -l <"$OUT")"
+    eq "running" running "$(cat "$FAKE/running")"
+}
+
+# Any gamestate but `none` is a match (warmup, knife, paused, going live...).
+test_match_guard_refuses_mods_and_all_for_any_loaded_match() {
+    local op
+    for op in mods all; do
+        match_state warmup 0
+        helper "$op"
+        eq "$op exit status" 75 "$RC"
+    done
+    eq "calls" '' "$(calls)"
+    eq "matchzy" 0.9.2 "$(cat "$CSGO/addons/matchzy/VERSION")"
+}
+
+test_match_guard_refuses_while_humans_are_connected() {
+    match_state none 3
+    helper mods
+    eq "exit status" 75 "$RC"
+    eq "calls" '' "$(calls)"
+    has "$OUT" "3 human player(s) connected"
+}
+
+test_match_guard_lets_an_idle_server_update() {
+    echo 2000 >"$FAKE/remote_build"
+    match_state none 0
+    helper game
+    eq "exit status" 0 "$RC"
+    eq "calls" 'check-update,update,start,' "$(calls)"
+    has "$OUT" "match guard: no match loaded and no humans connected"
+    st_eq .status succeeded
+}
+
+# The agent could not count humans: unknown, refused unless --force.
+test_match_guard_unknown_humans_block() {
+    local h
+    for h in null 99999 '"3"' -1; do
+        match_state none "$h"
+        helper game
+        eq "humans $h: exit status" 75 "$RC"
+        has "$OUT" "match guard: not running game"
+    done
+    eq "calls" '' "$(calls)"
+    helper --force game
+    eq "--force: exit status" 0 "$RC"
+}
+
+# A hook in the fake LinuxGSM rewrites the agent's match state mid-job.
+mid_job_match() { # mid_job_match <lgsm command> <gamestate|null> <humans|null> [rcon_ok]
+    local gs=$2
+    [ "$gs" = null ] || gs="\"$gs\""
+    printf '#!/usr/bin/env bash\nprintf %q "$(date +%%s)" >%q\n' \
+        "{\"written_at\": %s, \"rcon_ok\": ${4:-true}, \"gamestate\": $gs, \"humans\": $3}\n" \
+        "$RUN/match-state.json" >"$FAKE/hook_$1"
+    chmod +x "$FAKE/hook_$1"
+}
+
+# A match loaded while update-lgsm ran: `all` stops before the stop.
+test_match_guard_rechecks_before_the_stop() {
+    mid_job_match update-lgsm live 10
+    helper all
+    eq "exit status" 75 "$RC"
+    eq "calls" 'update-lgsm,' "$(calls)"
+    eq "running" running "$(cat "$FAKE/running")"
+    st_eq .status failed
+    st_eq .phase stop
+    has "$RUN/state.json" "match guard: did not stop the server: a match is loaded"
+    eq "matchzy" 0.9.2 "$(cat "$CSGO/addons/matchzy/VERSION")"
+}
+
+# Guarded `game` asks LinuxGSM whether there is a build first, then the
+# guard again, then updates.
+test_match_guard_game_checks_for_a_build_first() {
+    helper game
+    eq "no build: exit status" 0 "$RC"
+    eq "no build: calls" 'check-update,' "$(calls)"
+    st_eq .restarted false
+    : >"$FAKE/calls"
+    echo 2000 >"$FAKE/remote_build"
+    mid_job_match check-update warmup 0
+    helper game
+    eq "match loaded during check: exit status" 75 "$RC"
+    eq "match loaded during check: calls" 'check-update,' "$(calls)"
+    eq "build" 1000 "$(sed -n -E 's/.*"buildid"[[:space:]]+"([0-9]+)".*/\1/p' "$GS/serverfiles/steamapps/appmanifest_730.acf")"
+    has "$RUN/state.json" "match guard: did not run LinuxGSM update"
+}
+
+# After LinuxGSM's own update restart the plugin stack needs one more
+# restart. A match MatchZy reports withholds it; no answer (no plugins
+# loaded yet) does not.
+test_match_guard_before_the_plugin_restart() {
+    echo 2000 >"$FAKE/remote_build"
+    touch "$FAKE/strip_gameinfo"
+    mid_job_match update live 0
+    helper game
+    eq "loaded: exit status" 75 "$RC"
+    eq "loaded: calls" 'check-update,update,start,' "$(calls)"
+    has "$RUN/state.json" "did not restart the server to load the plugin stack"
+
+    setup
+    echo 2000 >"$FAKE/remote_build"
+    touch "$FAKE/strip_gameinfo"
+    mid_job_match update null null false
+    helper game
+    eq "unknown: exit status" 0 "$RC"
+    eq "unknown: calls" 'check-update,update,start,restart,' "$(calls)"
+}
+
+# `--unit` outside portal-gs-update@.service (typed by hand; systemd's
+# environment variables inherited through `sudo -E` prove nothing) is a
+# manual run: guarded, and it leaves the agent's request for the unit.
+test_match_guard_unit_outside_its_unit_is_guarded() {
+    local id=0b0e3c5e-7f0a-4c1d-9b7e-1a2b3c4d5e6f
+    ssh_cgroup
+    match_state live 10
+    echo "{\"job_id\": \"$id\", \"operation\": \"game\", \"trigger\": \"portal\", \"created_at\": $(date +%s)}" >"$RUN/request.json"
+    EXTRA_ENV='INVOCATION_ID=0123456789abcdef JOURNAL_STREAM=8:1234' helper --unit game
+    eq "exit status" 75 "$RC"
+    eq "calls" '' "$(calls)"
+    has "$OUT" "treated as a manual run"
+    [ -e "$RUN/request.json" ] || bad "a hand-typed --unit consumed the agent's request"
+    # Idle: it runs, as a local job, and still leaves the request alone.
+    match_state none 0
+    helper --unit game
+    eq "idle: exit status" 0 "$RC"
+    st_eq .trigger local
+    [ "$(st .job_id)" != "$id" ] || bad "a hand-typed --unit adopted the request"
+    [ -e "$RUN/request.json" ] || bad "a hand-typed --unit consumed the agent's request"
+    # Inside the unit: the portal's job, not guarded.
+    unit_cgroup
+    match_state live 10
+    helper --unit game
+    eq "unit: exit status" 0 "$RC"
+    st_eq .job_id "$id"
+    [ ! -e "$RUN/request.json" ] || bad "the unit should consume its request"
+}
+
+# MatchZy answering after LinuxGSM's update restart means the plugins are
+# loaded: then humans count as on any re-check.
+test_match_guard_plugin_restart_with_humans_after_an_update() {
+    echo 2000 >"$FAKE/remote_build"
+    touch "$FAKE/strip_gameinfo"
+    mid_job_match update none 4
+    helper game
+    eq "exit status" 75 "$RC"
+    eq "calls" 'check-update,update,start,' "$(calls)"
+    has "$RUN/state.json" "4 human player(s) connected"
+    has "$RUN/state.json" "WITHOUT its plugins"
+}
+
+# No new build, gameinfo.gi stripped under a running server (a hand-run
+# validate): nothing restarted it, so the restart gets the strict rule.
+test_match_guard_plugin_restart_without_an_update_is_strict() {
+    local how
+    for how in humans stale rcon_down; do
+        setup
+        sed -i '/csgo\/addons\/metamod/d' "$CSGO/gameinfo.gi"
+        case $how in
+            humans) mid_job_match check-update none 4 ;;
+            stale)
+                printf '#!/usr/bin/env bash\nprintf %q "$(($(date +%%s) - 1000))" >%q\n' \
+                    '{"written_at": %s, "rcon_ok": true, "gamestate": "none", "humans": 0}\n' \
+                    "$RUN/match-state.json" >"$FAKE/hook_check-update"
+                chmod +x "$FAKE/hook_check-update"
+                ;;
+            rcon_down) mid_job_match check-update null null false ;;
+        esac
+        helper game
+        eq "$how: exit status" 75 "$RC"
+        eq "$how: calls" 'check-update,' "$(calls)"
+        has "$RUN/state.json" "gameinfo.gi is repaired on disk"
+        grep -q 'csgo/addons/metamod' "$CSGO/gameinfo.gi" || bad "$how: gameinfo.gi was not repaired"
+    done
+}
+
+# GS_UPDATE_FORCE=1 (`force-update`): no check-update step (force-update
+# stops the server whatever the build), but the strict re-check right
+# before it.
+test_match_guard_force_update_path() {
+    EXTRA_ENV='GS_UPDATE_FORCE=1' helper game
+    eq "exit status" 0 "$RC"
+    eq "calls" 'force-update,start,' "$(calls)"
+    has "$OUT" "- run LinuxGSM force-update"
+    : >"$FAKE/calls"
+    # A match loaded while update-lgsm ran (all, forced game update): the
+    # re-check before the stop refuses; force-update never runs.
+    mid_job_match update-lgsm live 10
+    EXTRA_ENV='GS_UPDATE_FORCE=1' helper all
+    eq "all: exit status" 75 "$RC"
+    eq "all: calls" 'update-lgsm,' "$(calls)"
+}
+
+# No fresh reading from the agent is "unknown": refused unless --force.
+test_match_guard_refuses_on_unknown_state() {
+    local why
+    for why in missing stale future rcon_down no_gamestate garbage link; do
+        case $why in
+            missing) rm -f "$RUN/match-state.json" ;;
+            stale) match_state none 0 1000 ;;
+            future) match_state none 0 -600 ;;
+            rcon_down) match_state null null 5 false ;;
+            no_gamestate) match_state null 0 ;;
+            garbage) echo 'not json' >"$RUN/match-state.json" ;;
+            link)
+                match_state none 0
+                mv "$RUN/match-state.json" "$T/elsewhere.json"
+                ln -s "$T/elsewhere.json" "$RUN/match-state.json"
+                ;;
+        esac
+        helper game
+        eq "$why: exit status" 75 "$RC"
+        has "$OUT" "match guard: not running game"
+    done
+    eq "calls" '' "$(calls)"
+    [ ! -e "$RUN/state.json" ] || bad "a refused run wrote state.json"
+}
+
+test_match_guard_force_overrides_unknown_and_busy() {
+    echo 2000 >"$FAKE/remote_build"
+    rm -f "$RUN/match-state.json"
+    helper --force game
+    eq "unknown: exit status" 0 "$RC"
+    has "$OUT" "proceeding anyway (--force)"
+    eq "calls" 'check-update,update,start,' "$(calls)"
+    : >"$FAKE/calls"
+    match_state live 10
+    helper --force mods
+    eq "busy: exit status" 0 "$RC"
+    has "$OUT" "proceeding anyway (--force)"
+    eq "matchzy" 0.9.3 "$(cat "$CSGO/addons/matchzy/VERSION")"
+}
+
+# Agent-started jobs are gated by the portal (with its own override); the
+# helper does not second-guess them.
+test_match_guard_leaves_unit_jobs_to_the_portal() {
+    match_state live 10
+    helper --unit game
+    eq "exit status" 0 "$RC"
+    hasnt "$OUT" "match guard"
+}
+
+# Operations that never stop the server are not guarded.
+test_match_guard_skips_operations_that_do_not_restart() {
+    local op
+    match_state live 10
+    for op in check lgsm repair-config verify-config; do
+        helper "$op"
+        eq "$op exit status" 0 "$RC"
+    done
+    hasnt "$OUT" "match guard"
+    case $(calls) in *stop* | *restart* | *start*) bad "the server was touched: $(calls)" ;; esac
+}
+
+test_force_flag_is_parsed_strictly() {
+    helper --force
+    eq "bare --force" 64 "$RC"
+    helper --bogus game
+    eq "unknown flag" 64 "$RC"
+    helper --force --unit game
+    eq "both flags" 0 "$RC"
+}
+
+# A new build on an intact gameinfo.gi: LinuxGSM's own restart loaded the
+# plugins; the helper verifies that and does not restart again — whatever
+# the agent's file says by then (probes c, c2: stale, removed).
+test_match_guard_new_build_intact_gameinfo_no_second_restart() {
+    local how
+    for how in fresh stale missing; do
+        setup
+        echo 2000 >"$FAKE/remote_build"
+        case $how in
+            stale)
+                printf '#!/usr/bin/env bash\nprintf %q "$(($(date +%%s) - 1000))" >%q\n' \
+                    '{"written_at": %s, "rcon_ok": true, "gamestate": "none", "humans": 0}\n' \
+                    "$RUN/match-state.json" >"$FAKE/hook_update"
+                chmod +x "$FAKE/hook_update"
+                ;;
+            missing)
+                printf '#!/usr/bin/env bash\nrm -f %q\n' "$RUN/match-state.json" >"$FAKE/hook_update"
+                chmod +x "$FAKE/hook_update"
+                ;;
+        esac
+        helper game
+        eq "$how: exit status" 0 "$RC"
+        eq "$how: calls" 'check-update,update,start,' "$(calls)"
+        st_eq .restarted true
+        st_eq .load.matchzy true
+        st_eq .after.cs2_build 2000
+        has "$OUT" "not restarting again"
+    done
+}
+
+# After LinuxGSM restarted the server on a stripped gameinfo.gi, only a
+# FRESH reading that MatchZy cannot answer lets the plugin restart through;
+# a missing, stale or malformed file refuses.
+test_match_guard_plugin_restart_needs_a_fresh_reading() {
+    local how
+    for how in stale missing bad_timestamp; do
+        setup
+        echo 2000 >"$FAKE/remote_build"
+        touch "$FAKE/strip_gameinfo"
+        case $how in
+            stale)
+                printf '#!/usr/bin/env bash\nprintf %q "$(($(date +%%s) - 1000))" >%q\n' \
+                    '{"written_at": %s, "rcon_ok": false, "gamestate": null, "humans": null}\n' \
+                    "$RUN/match-state.json" >"$FAKE/hook_update"
+                ;;
+            missing) printf '#!/usr/bin/env bash\nrm -f %q\n' "$RUN/match-state.json" >"$FAKE/hook_update" ;;
+            bad_timestamp)
+                printf '#!/usr/bin/env bash\necho %q >%q\n' \
+                    '{"written_at": "soon", "rcon_ok": false, "gamestate": null, "humans": null}' \
+                    "$RUN/match-state.json" >"$FAKE/hook_update"
+                ;;
+        esac
+        chmod +x "$FAKE/hook_update"
+        helper game
+        eq "$how: exit status" 75 "$RC"
+        eq "$how: calls" 'check-update,update,start,' "$(calls)"
+        has "$RUN/state.json" "WITHOUT its plugins"
+    done
+    # MatchZy not answering, freshly reported: through.
+    setup
+    echo 2000 >"$FAKE/remote_build"
+    touch "$FAKE/strip_gameinfo"
+    mid_job_match update null 0
+    helper game
+    eq "no gamestate: exit status" 0 "$RC"
+    eq "no gamestate: calls" 'check-update,update,start,restart,' "$(calls)"
+}
+
+# force-update restarts the server even on the same build: with a stripped
+# gameinfo.gi that is LinuxGSM's restart, so the plugin restart gets the
+# `restarted` rule, not the strict one.
+test_match_guard_force_update_with_stripped_gameinfo() {
+    sed -i '/csgo\/addons\/metamod/d' "$CSGO/gameinfo.gi"
+    mid_job_match force-update null null false
+    EXTRA_ENV='GS_UPDATE_FORCE=1' helper game
+    eq "rcon down: exit status" 0 "$RC"
+    eq "rcon down: calls" 'force-update,start,restart,' "$(calls)"
+    st_eq .load.matchzy true
+
+    setup
+    sed -i '/csgo\/addons\/metamod/d' "$CSGO/gameinfo.gi"
+    mid_job_match force-update live 2
+    EXTRA_ENV='GS_UPDATE_FORCE=1' helper game
+    eq "match: exit status" 75 "$RC"
+    eq "match: calls" 'force-update,start,' "$(calls)"
+    has "$RUN/state.json" "WITHOUT its plugins"
+}
+
+# Probe E: the production helper (TEST_MODE=0) ignores every GS_UPDATE_*
+# path/identity override — a crafted cgroup file, run directory or config
+# passed through `sudo -E` changes nothing: here it looks for the real
+# /etc/portal/gs-update.conf (absent on a test machine: exit 78) and never
+# touches the test tree.
+test_production_ignores_path_overrides() {
+    local id=0b0e3c5e-7f0a-4c1d-9b7e-1a2b3c4d5e6f
+    if [ -e /etc/portal/gs-update.conf ]; then
+        notice "skipped: /etc/portal/gs-update.conf exists on this machine"
+        return
+    fi
+    grep -q '^readonly TEST_MODE=0$' "$REAL_HELPER" || bad "the shipped helper must have TEST_MODE=0"
+    match_state live 10
+    echo '0::/portal-gs-update@game.service' >"$T/fakecg"
+    echo "{\"job_id\": \"$id\", \"operation\": \"game\", \"trigger\": \"portal\", \"created_at\": $(date +%s)}" >"$RUN/request.json"
+    HELPER=$REAL_HELPER EXTRA_ENV="GS_UPDATE_CGROUP_FILE=$T/fakecg" helper --unit game
+    eq "exit status" 78 "$RC"
+    has "$OUT" "/etc/portal/gs-update.conf not found"
+    eq "calls" '' "$(calls)"
+    [ -e "$RUN/request.json" ] || bad "the request was consumed"
+    [ ! -e "$RUN/state.json" ] || bad "the test run directory was used"
+}
+
+# `update` installed a new build, then exited non-zero (LinuxGSM warnings:
+# 3; our timeout: 124). It had stopped the old process first. Probes a-c.
+failed_update_after_install() { # failed_update_after_install <running|stopped> <rcon_ok> [strip]
+    cat >"$FAKE/hook_update" <<H
+#!/usr/bin/env bash
+sed -i -E 's/("buildid"[[:space:]]+)"[0-9]+"/\1"2000"/' "$GS/serverfiles/steamapps/appmanifest_730.acf"
+${3:+sed -i '/csgo\/addons\/metamod/d' "$CSGO/gameinfo.gi"}
+echo $1 >"$FAKE/running"
+printf '{"written_at": %s, "rcon_ok": $2, "gamestate": null, "humans": null}\n' "\$(date +%s)" >"$RUN/match-state.json"
+H
+    chmod +x "$FAKE/hook_update"
+    echo 3 >"$FAKE/update_rc"
+    echo 2000 >"$FAKE/remote_build"
+}
+
+# a: running again, without plugins (stripped file): the relaxed restart.
+test_failed_update_after_install_running_pluginless() {
+    failed_update_after_install running true strip
+    helper game
+    eq "exit status" 1 "$RC"
+    eq "calls" 'check-update,update,start,restart,' "$(calls)"
+    eq "running" running "$(cat "$FAKE/running")"
+    st_eq .load.matchzy true
+    [[ $(st .error) == 'LinuxGSM update exited with status 3' ]] || bad "error: $(st .error)"
+}
+
+# b, c: left stopped (stripped or intact file): started on the repaired
+# files, verified, and the result says so — never "no new build".
+test_failed_update_after_install_left_stopped() {
+    local strip
+    for strip in strip ''; do
+        setup
+        failed_update_after_install stopped false "$strip"
+        helper game
+        eq "${strip:-intact}: exit status" 1 "$RC"
+        eq "${strip:-intact}: calls" 'check-update,update,start,' "$(calls)"
+        eq "${strip:-intact}: running" running "$(cat "$FAKE/running")"
+        st_eq .load.matchzy true
+        st_eq .restarted true
+        [[ $(st .error) == *'the server was found stopped and was started' ]] || bad "error: $(st .error)"
+        hasnt "$OUT" "no new build"
+        grep -q 'csgo/addons/metamod' "$CSGO/gameinfo.gi" || bad "gameinfo.gi not repaired"
+    done
+}
+
+# Left stopped and `start` fails: the result says the server is STOPPED.
+test_failed_update_then_failed_start_says_stopped() {
+    failed_update_after_install stopped false
+    echo 1 >"$FAKE/start_rc"
+    helper game
+    eq "exit status" 1 "$RC"
+    eq "running" stopped "$(cat "$FAKE/running")"
+    [[ $(st .error) == *'the server is STOPPED' ]] || bad "error: $(st .error)"
+}
+
+# `update` failed without installing anything, server still up, file intact.
+test_failed_update_without_install_leaves_the_server_alone() {
+    echo 2000 >"$FAKE/remote_build"
+    echo 3 >"$FAKE/update_rc"
+    helper game
+    eq "exit status" 1 "$RC"
+    eq "calls" 'check-update,update,start,' "$(calls)"
+    st_eq .restarted false
+    has "$OUT" "failed without installing a build; the server is still running"
+}
+
+# A server that was stopped before a --unit run that installs a new build
+# (LinuxGSM does not start what was not running) is started.
+test_new_build_on_a_stopped_server_is_started() {
+    echo stopped >"$FAKE/running"
+    echo 2000 >"$FAKE/remote_build"
+    helper --unit game
+    eq "exit status" 0 "$RC"
+    eq "calls" 'update,start,' "$(calls)"
+    eq "running" running "$(cat "$FAKE/running")"
+    st_eq .load.matchzy true
+}
+
+# d: the relaxed restart refuses with humans on the server, even though
+# MatchZy does not answer.
+test_relaxed_restart_refuses_with_humans() {
+    echo 2000 >"$FAKE/remote_build"
+    touch "$FAKE/strip_gameinfo"
+    mid_job_match update null 3
+    helper game
+    eq "exit status" 75 "$RC"
+    eq "calls" 'check-update,update,start,' "$(calls)"
+    has "$RUN/state.json" "WITHOUT its plugins"
 }
 
 # --- runner ------------------------------------------------------------------

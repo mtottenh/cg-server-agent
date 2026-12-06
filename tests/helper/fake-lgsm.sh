@@ -16,6 +16,9 @@
 #   fake/lock_cfg         `mods-update` makes csgo/cfg read-only
 #   fake/slow_check       `check-update` takes this many seconds
 #   fake/update_rc        exit status of `update`
+#   fake/hook_<command>   run (as a script) before <command> does anything —
+#                         the tests use it to change the agent's match state
+#                         while a job is under way
 #   fake/orphan           `update` leaves a detached process behind (as
 #                         SteamCMD under `runuser -l` would) and one that
 #                         looks like the tmux server, then hangs
@@ -36,6 +39,9 @@ manifest="$root/serverfiles/steamapps/appmanifest_730.acf"
 console="$root/log/console/cs2server-console.log"
 
 echo "$*" >>"$fake/calls"
+if [ -n "${1:-}" ] && [ -x "$fake/hook_$1" ]; then
+    "$fake/hook_$1"
+fi
 
 local_build() { sed -n -E 's/^[[:space:]]*"buildid"[[:space:]]+"([0-9]+)".*/\1/p' "$manifest"; }
 

@@ -10,14 +10,16 @@
 # failed unit start left behind.
 #
 # Match guard: run from cron or by hand, `game`, `mods` and `all` (the
-# operations that can stop or restart CS2) first look at what the agent last
-# saw of the server (/run/portal-gs-update/match-state.json, see
-# match_guard). A match loaded or humans connected: exit 75 without touching
-# anything. No fresh reading from the agent: the same, unless `--force`
-# (which also overrides a match in progress — the operator's call; it is
-# unrelated to GS_UPDATE_FORCE). `--unit` runs are not guarded here: the
-# portal gates those itself before it asks the agent (live or imminent
-# reservation, humans connected, with its own admin override).
+# operations that can stop or restart CS2) look at what the agent last saw of
+# the server (/run/portal-gs-update/match-state.json, see match_guard) before
+# they start AND again right before each point where they would stop or
+# restart it. A match loaded, humans connected, or no fresh reading from the
+# agent: exit 75 without stopping anything, unless `--force` (which also
+# overrides a match in progress — the operator's call; it is unrelated to
+# GS_UPDATE_FORCE). `--unit` runs started by systemd are not guarded here:
+# the portal gates those itself before it asks the agent (live or imminent
+# reservation, humans connected, with its own admin override). `--unit`
+# typed by hand (no systemd INVOCATION_ID/JOURNAL_STREAM) is guarded.
 #
 # `verify-config` is not a job: it only reads the MatchZy config and writes
 # /run/portal-gs-update/config.json (is demo upload wired, are the portal's
@@ -93,9 +95,10 @@ FORCE=${GS_UPDATE_FORCE:-0}
 # A request file older than this was meant for a helper that never ran.
 readonly REQUEST_MAX_AGE=60
 # The agent rewrites match-state.json every ~30 s (every heartbeat, and on
-# its own while the portal is unreachable). Older than this: the agent is
-# not running, or cannot write — the match state is unknown.
-readonly MATCH_STATE_MAX_AGE=180
+# its own while the portal is unreachable; at most ~55 s apart plus RCON
+# time). Older than this: the agent is not running, or cannot write — the
+# match state is unknown.
+readonly MATCH_STATE_MAX_AGE=75
 # No read from the game tree may hang (a FIFO where a file should be) or
 # swallow something huge.
 readonly TREE_READ_TIMEOUT=20 TREE_FILE_MAX=1048576 CONSOLE_MAX=67108864
@@ -129,6 +132,8 @@ USE_LOGGER=0
 #            server itself, but only when there is an update
 TX_STAGE=none RECOVERY_NOTE='' RESTORE_NOTE=''
 UNIT=0 IGNORE_MATCH=0
+# 1: this run is subject to the match guard (set by match_guard).
+GUARDED=0 BUSY_EXIT=0
 
 usage() {
     echo "usage: $PROG [--unit] [--force] check|lgsm|game|mods|all|repair-config|verify-config" >&2
@@ -416,7 +421,7 @@ now_iso() { date -u +%FT%TZ; }
 # like request.json (read_untrusted) and every field is checked.
 match_state() {
     local copy="$WORK/match-state.json" at rok gs humans age
-    MATCH_VERDICT=unknown
+    MATCH_VERDICT=unknown MATCH_GS=''
     if ! read_untrusted "$RUN_DIR/match-state.json" 4096 >"$copy" 2>/dev/null \
         || ! jq -e 'type == "object"' "$copy" >/dev/null 2>&1; then
         MATCH_REASON="no match state from the agent ($RUN_DIR/match-state.json missing or unreadable; is portal-server-agent >= 0.4.0 running?)"
@@ -444,12 +449,17 @@ match_state() {
         MATCH_REASON="MatchZy did not report a gamestate ${age}s ago (plugin stack not loaded?)"
         return
     fi
+    MATCH_GS=$gs
     if [ "$gs" != none ]; then
         MATCH_VERDICT=busy
         MATCH_REASON="a match is loaded (MatchZy gamestate '$gs', ${age}s ago)"
         return
     fi
-    if [[ $humans =~ ^[0-9]{1,4}$ ]] && [ "$humans" -gt 0 ]; then
+    if ! [[ $humans =~ ^[0-9]{1,4}$ ]]; then
+        MATCH_REASON="the agent could not tell how many humans are connected (${age}s ago)"
+        return
+    fi
+    if [ "$humans" -gt 0 ]; then
         MATCH_VERDICT=busy
         MATCH_REASON="$humans human player(s) connected (${age}s ago)"
         return
@@ -461,10 +471,14 @@ match_state() {
 # Before an operation that can stop or restart CS2 runs from cron or by hand:
 # never into a live match. Refused → EX_BUSY with one line, before any state
 # is written (nothing to report: nothing was done; cron tries again next
-# time). `--unit` jobs are gated by the portal before they are started.
+# time). `--unit` jobs started by systemd are gated by the portal before
+# they are started; `--unit` typed by hand is not trusted to have been.
 match_guard() {
     case $OP in game | mods | all) ;; *) return 0 ;; esac
-    [ "$UNIT" = 1 ] && return 0
+    if [ "$UNIT" = 1 ] && { [ -n "${INVOCATION_ID:-}" ] || [ -n "${JOURNAL_STREAM:-}" ]; }; then
+        return 0
+    fi
+    GUARDED=1
     match_state
     case $MATCH_VERDICT in
         idle)
@@ -479,6 +493,32 @@ match_guard() {
             fi
             ;;
     esac
+}
+
+# The same question again, inside a job, immediately before the server would
+# be stopped or restarted: a match can be loaded while SteamCMD or
+# update-lgsm runs. <what> says what would happen. `strict`: anything but
+# idle refuses (nothing was stopped yet). `loaded`: only a match MatchZy
+# reports as loaded refuses — used before the restart that loads the plugin
+# stack after LinuxGSM's own update restart (or a stripped gameinfo.gi):
+# the server is running without its plugins, so MatchZy cannot answer and
+# no match can be on; whoever is connected is on a server that cannot host
+# one, and leaving it pluginless until the next night is worse.
+# Refused: the job ends `failed` with the reason, exit 75. Never returns then.
+match_recheck() { # match_recheck strict|loaded <what>
+    local mode=$1 what=$2
+    [ "$GUARDED" = 1 ] || return 0
+    match_state
+    if [ "$MATCH_VERDICT" = idle ] || { [ "$mode" = loaded ] && { [ -z "$MATCH_GS" ] || [ "$MATCH_GS" = none ]; }; }; then
+        log "match guard: $MATCH_REASON - $what"
+        return 0
+    fi
+    if [ "$IGNORE_MATCH" = 1 ]; then
+        log "match guard: $MATCH_REASON - $what anyway (--force)"
+        return 0
+    fi
+    BUSY_EXIT=1
+    finish failed "match guard: did not $what: $MATCH_REASON (--force overrides)"
 }
 
 # The published document is assembled in $WORK/state.pub (root-private) and
@@ -582,6 +622,7 @@ finish() { # finish <status> [error] — terminal; never returns
         rolled_back) code=$EX_ROLLED_BACK ;;
         *) code=$EX_FAILED ;;
     esac
+    [ "$BUSY_EXIT" = 0 ] || code=$EX_BUSY
     exit "$code"
 }
 
@@ -1668,17 +1709,31 @@ op_lgsm() {
 game_update_cmd() { if [ "$FORCE" = 1 ]; then echo force-update; else echo update; fi; }
 
 op_game() {
-    local before_build after_build update_rc=0
+    local before_build after_build update_rc=0 skip_update=0
     st '.before = $v' --argjson v "$(installed_versions)"
     before_build=$(ver_cs2)
-    phase game-update
-    # LinuxGSM stops and restarts the server itself around an update — if
-    # there is one. Interrupted in there, on_exit makes sure the server is
-    # up, without pretending it was restarted when it never went down.
-    TX_STAGE=maybe
-    run_lgsm "$(game_update_cmd)" || update_rc=$?
-    # The phase that broke, whatever comes after it.
-    [ "$update_rc" -eq 0 ] || st '.failed_phase = "game-update"'
+    if [ "$GUARDED" = 1 ] && [ "$FORCE" != 1 ]; then
+        # Guarded: find out first whether there is anything to install, so
+        # the guard is asked again right before LinuxGSM's `update`, which
+        # stops the server as soon as its own remote-build query is done.
+        phase check
+        latest_cs2
+        if [ -n "$LATEST_CS2" ] && [ "$LATEST_CS2" = "$before_build" ]; then
+            log "no new CS2 build ($before_build) - not running LinuxGSM update"
+            skip_update=1
+        fi
+    fi
+    if [ "$skip_update" != 1 ]; then
+        phase game-update
+        match_recheck strict "run LinuxGSM $(game_update_cmd) (it stops the server when there is a new build)"
+        # LinuxGSM stops and restarts the server itself around an update — if
+        # there is one. Interrupted in there, on_exit makes sure the server is
+        # up, without pretending it was restarted when it never went down.
+        TX_STAGE=maybe
+        run_lgsm "$(game_update_cmd)" || update_rc=$?
+        # The phase that broke, whatever comes after it.
+        [ "$update_rc" -eq 0 ] || st '.failed_phase = "game-update"'
+    fi
     # Whatever the update said, never leave a stripped gameinfo.gi behind.
     phase gameinfo
     if ! gameinfo_assert; then
@@ -1690,6 +1745,7 @@ op_game() {
         # LinuxGSM restarts the server itself after an update, but with the
         # stripped gameinfo.gi; one more restart loads the plugin stack.
         phase restart
+        match_recheck loaded "restart the server to load the plugin stack (it keeps running without it until the next run)"
         console_mark
         run_lgsm restart || log "WARNING: restart exited non-zero"
         TX_STAGE=started
@@ -1756,6 +1812,7 @@ mods_transaction() { # mods_transaction <with_game 0|1>
     config_capture before
 
     phase stop
+    match_recheck strict "stop the server"
     TX_STAGE=down
     run_lgsm stop || log "WARNING: stop exited non-zero (server may already have been down)"
 

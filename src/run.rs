@@ -446,6 +446,12 @@ pub fn exec_refusal(command: &str) -> Option<String> {
     if verb.is_empty() {
         return Some("empty command".to_string());
     }
+    // The Source console accepts a quoted command name (`"rcon_password" x`),
+    // which would slip past the verb lists below; no legitimate admin command
+    // needs one.
+    if verb.contains('"') {
+        return Some("a quoted command name is not allowed".to_string());
+    }
     const PORTAL_OWNED: &[&str] = &[
         "rcon_password",
         "sv_password",
@@ -818,6 +824,9 @@ mod tests {
         assert!(exec_refusal("quit").is_some());
         assert!(exec_refusal("_restart").is_some());
         assert!(exec_refusal("mp_warmuptime 60; rcon_password x").is_some());
+        assert!(exec_refusal("\"rcon_password\" x").is_some());
+        assert!(exec_refusal("\"css_restore\" 3").is_some());
+        assert!(exec_refusal("say \"gl hf\"").is_none());
         assert!(exec_refusal("status\r").is_some());
         assert!(exec_refusal("   ").is_some());
     }

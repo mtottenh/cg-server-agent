@@ -308,6 +308,43 @@ in `/run/portal-gs-update` is ever read by root.
 
 Tests: `tests/helper/run.sh` (fake game tree + fake LinuxGSM; no root).
 
+## Verification on a non-live server (0.4.0)
+
+Things the unit tests cannot settle; check them on a CS2 host that is not
+running a match before relying on the features:
+
+1. **`sv_password` over RCON.** What does `rcon sv_password` print? The
+   heartbeat's `sv_password_sha256` must equal `sha256` of a value you set
+   with `set_password` (and of `""` on an open server). If it is `null`,
+   the output shape is not one the parser knows.
+2. **A protected cvar reading back empty.** If CS2 answers a protected
+   cvar's query over RCON with an empty value instead of the real one, the
+   agent reports the hash of `""` and the portal raises a *confident false
+   mismatch* (and keeps re-applying). Set a password, read it back: the
+   value must be the one set.
+3. **The console log.** Does CS2 write RCON command output, or
+   `rcon from "…": command "sv_password …"` lines, into its console log
+   (LinuxGSM's `log/console/*-console.log`)? If it does, the 30 s
+   fingerprint read — and `set_password` itself — put the live password on
+   disk every heartbeat. Until that is resolved the fingerprint read must be
+   made configurable and switched off (it is not configurable in 0.4.0).
+4. **`set_password` takes effect at once**, and the read-back right after it
+   shows the new value.
+5. **`status` and the match guard.** Does CS2 still print the
+   `players : N humans, M bots` line (1.41 dropped `map :`)? If not, the
+   agent counts the player table instead — check that `humans` in
+   `/run/portal-gs-update/match-state.json` is right with a player and a
+   bot connected. Check whether GOTV/SourceTV counts as a bot (as in CS:GO)
+   or as a human; as a human, every server with `tv_enable 1` would look
+   busy to the guard forever.
+6. **MatchZy's idle gamestate** is `none` (the guard and the agent's config
+   reload both assume it), and `match-state.json` turns `loading` right
+   after a `load_match`.
+7. **Permissions.** The agent (as `portal-agent`) can create
+   `match-state.json` in `/run/portal-gs-update`, and `sudo portal-gs-update
+   game` reads it (it is read through `runuser -u portal-agent`; the tests
+   only cover the direct path).
+
 ## Protocol
 
 JSON text frames over the WebSocket. Everything added in 0.3.0 and 0.4.0 is
@@ -447,7 +484,7 @@ Every 30 s:
 ```json
 {
   "type": "heartbeat",
-  "agent_version": "0.3.0",
+  "agent_version": "0.4.0",
   "rcon_ok": true,
   "get5_status": { },
   "status_output": "…",
@@ -497,13 +534,17 @@ Every 30 s:
   (`e3b0c442…b855`). `null` when RCON failed or the answer could not be
   parsed — never a guess. Accepted answers: the first line starting with
   `sv_password` or `"sv_password"` followed by `=`, then a quoted value
-  (`"abc"`, possibly `""`), an unquoted word (`abc`), or nothing; anything
-  after the value (` ( def. "" )`, flags, help lines) is ignored. A masked
-  value (`***PROTECTED***`) is `null`. **CS2's exact output for this has not
-  been checked on a real server yet** — verify it on a non-live host
-  (`rcon sv_password` → is the field the hash of the value you set?) before
-  relying on the portal's mismatch alarm. The value and its hash are never
-  logged.
+  (`"abc"`, possibly `""`, anything after the closing quote ignored), one
+  unquoted word (`abc`) followed by nothing or ` ( def. … )`, or nothing /
+  only ` ( def. … )` (empty). An unquoted value followed by anything else
+  (help text, a second word, flags) and a masked value (`***PROTECTED***`)
+  are `null`; later lines are ignored. **CS2's exact output for this has
+  not been checked on a real server yet** — see "Verification on a non-live
+  server" below before relying on the portal's mismatch alarm.
+  It is an unsalted hash of a low-entropy secret (10 lowercase
+  alphanumerics): it can be brute-forced, so it travels only over the mTLS
+  channel and must never be logged or persisted by either side — the agent
+  logs neither the value nor the hash.
 
 ### Agent → portal: update frames (0.3.0+)
 

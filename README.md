@@ -146,37 +146,58 @@ Busy or unknown, at the start: exit **75** with one line
 (`match guard: not running game: a match is loaded (MatchZy gamestate 'live', 12s ago); nothing was touched …`)
 before anything is stopped, downloaded or written — no `state.json`, no job
 result. Cron simply tries again the next night. Busy or unknown later, at a
-re-check: the job ends `failed` with
-`match guard: did not stop the server: …` (or `did not run LinuxGSM update`,
-`did not restart …`) and exit 75; the server was not stopped. The re-checks:
+re-check: the job ends `failed` with `match guard: did not …: <reason>;
+<what that leaves behind>` and exit 75. The re-checks:
 
 - `mods` / `all`: right before `stop` — after the snapshot and, for `all`,
-  after `update-lgsm` (up to 10 minutes);
+  after `update-lgsm` (up to 10 minutes). Refused: the server was not
+  stopped (for `all`, LinuxGSM itself was already updated);
 - `game`: a guarded run first asks LinuxGSM `check-update` for the remote
-  build. No new build: it stops there, `update` is never run. A new build
-  (or no answer): the guard is asked again, then `update` runs;
-- `game`, before the helper's own restart that loads the plugin stack after
-  LinuxGSM's update restart: only a match MatchZy *reports* stops it. The
-  server is then running without its plugins (MatchZy cannot answer, no
-  match can be on), so "unknown" there does not withhold the restart.
+  build. No new build: `update` is never run. A new build (or no answer):
+  the guard is asked again, then `update` runs. Refused: the server was not
+  stopped;
+- `game`, before the helper's own restart that loads the plugin stack (when
+  `gameinfo.gi` had lost the Metamod line):
+  - if this run's `update` installed a new build, LinuxGSM has **already
+    restarted** the server, on the stripped file. MatchZy normally cannot
+    answer then (no plugins, no match), and that "unknown" does not
+    withhold the restart. If MatchZy does answer, the plugins are loaded
+    after all and the strict rule applies: gamestate `none` and no humans.
+    Refused here, the server keeps running the new build **without its
+    plugins** until someone restarts it — a later run sees the same build
+    and a repaired file and does not restart it;
+  - if nothing restarted the server (no new build; the file was stripped
+    under a running server, e.g. by a hand-run `validate`), the strict rule
+    applies. Refused, the file is repaired on disk and takes effect at the
+    server's next restart.
 
-**What is left:** LinuxGSM's `update` does its own remote-build query
-(SteamCMD, typically 30–120 s) before it stops the server, and the helper
-cannot look in between: a match loaded in that window, after the last
-re-check, is still interrupted. So are the few seconds between a re-check
-and `stop`, and anything the agent has not yet seen (up to one write
-interval, minus `load_match`, which is recorded at once). With
-`GS_UPDATE_FORCE=1` there is no `check-update` step.
+**What is left** (documented residuals, not fixed):
+
+- LinuxGSM's `update` does its own remote-build query (SteamCMD, typically
+  30–120 s) before it stops the server, and the helper cannot look in
+  between: a match loaded in that window, after the last re-check, is still
+  interrupted. So are the few seconds between a re-check and `stop`. With
+  `GS_UPDATE_FORCE=1` there is no `check-update` step (`force-update` stops
+  the server whatever the build), only the re-check right before it.
+- `written_at` is when the agent wrote the file, not when it asked the
+  server: the reading itself can be a few seconds (RCON round-trips) older,
+  and anything that happened since is unseen for up to one write interval
+  (~55 s at most).
+- A `load_match` is recorded as `loading` at once and held for 60 s. If
+  MatchZy takes longer than that to fetch the match config, a reading of
+  `none` after the hold counts as idle until MatchZy reports the match.
 
 `--force` proceeds anyway, for unknown and busy alike, at the start and at
 every re-check, and says so in the log. (It is unrelated to
 `GS_UPDATE_FORCE=1`, which makes `game`/`all` use LinuxGSM's
-`force-update`.) Jobs the agent starts through systemd (`--unit`, with
-systemd's `INVOCATION_ID`/`JOURNAL_STREAM` in the environment) are not
-guarded by the helper: the portal gates those before it sends
-`update_start` (live or imminent reservation, humans connected, with an
-admin override), and the helper does not second-guess that. `--unit` typed
-by hand has neither variable and is guarded like any manual run.
+`force-update`.) Jobs the agent starts (`--unit`, honoured only when the
+helper runs inside `portal-gs-update@<op>.service`, as `/proc/self/cgroup`
+shows — environment variables like `INVOCATION_ID` can be inherited, the
+cgroup cannot) are not guarded by the helper: the portal gates those before
+it sends `update_start` (live or imminent reservation, humans connected,
+with an admin override), and the helper does not second-guess that.
+`--unit` anywhere else (typed by hand) is a manual run: guarded, and it
+never consumes the agent's `request.json`.
 
 **Re-enabling the nightly cron.** The match guard is what makes the nightly
 run safe during a match. Once the host runs agent ≥ 0.4.0 (check that

@@ -24,8 +24,6 @@ OVR_END='// END PORTAL MANAGED — matchzy overrides'
 
 pass=0 fail=0 current='' current_failed=0
 EXTRA_ENV=''
-# What systemd sets for a unit: `--unit` is only trusted with it.
-UNIT_ENV='INVOCATION_ID=0123456789abcdef'
 T='' GS='' CSGO='' FAKE='' RUN='' STATE='' CFG='' OUT='' RC=0
 
 # --- assertions --------------------------------------------------------------
@@ -159,10 +157,15 @@ EOF
     echo '{"tag_name": "v1.0.380"}' >"$T/api/repos/roflmuffin/CounterStrikeSharp/releases/latest"
     echo '{"tag_name": "0.9.3"}' >"$T/api/repos/shobhit-pathak/MatchZy/releases/latest"
     echo 'mmsource-2.0.0-git1491-linux.tar.gz' >"$T/mms-latest"
+    # The helper runs inside its unit (`--unit` is honoured only there).
+    unit_cgroup
     # The agent saw an idle server a moment ago: the match guard lets
     # cron/manual game, mods and all runs through.
     match_state none 0
 }
+
+unit_cgroup() { echo '0::/system.slice/system-portal\x2dgs\x2dupdate.slice/portal-gs-update@game.service' >"$T/cgroup"; }
+ssh_cgroup() { echo '0::/user.slice/user-0.slice/session-4.scope' >"$T/cgroup"; }
 
 match_state() { # match_state <gamestate|null> <humans|null> [age s] [rcon_ok] — as the agent writes it
     local gs=$1
@@ -185,7 +188,7 @@ helper() { # helper <op> — sets RC, output in $OUT
         GS_UPDATE_VERIFY_POLL=0.2 \
         GS_UPDATE_PUMP_INTERVAL=0.05 \
         GS_UPDATE_LOCK_WAIT=1 \
-        ${UNIT_ENV:+$UNIT_ENV} \
+        GS_UPDATE_CGROUP_FILE="$T/cgroup" \
         ${EXTRA_ENV:+$EXTRA_ENV} \
         "$HELPER" "$@" >"$OUT" 2>&1
     RC=$?
@@ -810,7 +813,7 @@ helper_bg() { # like helper, but exec'd in the background: $! is the helper itse
         GS_UPDATE_LGSM_DIRECT=1 GS_UPDATE_NO_SYSLOG=1 \
         GS_UPDATE_GITHUB_API="file://$T/api" GS_UPDATE_MMS_URL="file://$T/mms-latest" \
         GS_UPDATE_VERIFY_POLL=0.2 GS_UPDATE_PUMP_INTERVAL=0.05 GS_UPDATE_LOCK_WAIT=1 \
-        ${UNIT_ENV:+$UNIT_ENV} \
+        GS_UPDATE_CGROUP_FILE="$T/cgroup" \
         "$HELPER" "$@" >"$OUT" 2>&1) &
 }
 wait_for_phase() { # wait_for_phase <phase> [log line] — up to 10 s
@@ -1567,12 +1570,88 @@ test_match_guard_before_the_plugin_restart() {
     eq "unknown: calls" 'check-update,update,restart,' "$(calls)"
 }
 
-# `--unit` typed by hand is not systemd's: it gets the guard.
-test_match_guard_hand_typed_unit_is_guarded() {
+# `--unit` outside portal-gs-update@.service (typed by hand; systemd's
+# environment variables inherited through `sudo -E` prove nothing) is a
+# manual run: guarded, and it leaves the agent's request for the unit.
+test_match_guard_unit_outside_its_unit_is_guarded() {
+    local id=0b0e3c5e-7f0a-4c1d-9b7e-1a2b3c4d5e6f
+    ssh_cgroup
     match_state live 10
-    UNIT_ENV='' helper --unit game
+    echo "{\"job_id\": \"$id\", \"operation\": \"game\", \"trigger\": \"portal\", \"created_at\": $(date +%s)}" >"$RUN/request.json"
+    EXTRA_ENV='INVOCATION_ID=0123456789abcdef JOURNAL_STREAM=8:1234' helper --unit game
     eq "exit status" 75 "$RC"
     eq "calls" '' "$(calls)"
+    has "$OUT" "treated as a manual run"
+    [ -e "$RUN/request.json" ] || bad "a hand-typed --unit consumed the agent's request"
+    # Idle: it runs, as a local job, and still leaves the request alone.
+    match_state none 0
+    helper --unit game
+    eq "idle: exit status" 0 "$RC"
+    st_eq .trigger local
+    [ "$(st .job_id)" != "$id" ] || bad "a hand-typed --unit adopted the request"
+    [ -e "$RUN/request.json" ] || bad "a hand-typed --unit consumed the agent's request"
+    # Inside the unit: the portal's job, not guarded.
+    unit_cgroup
+    match_state live 10
+    helper --unit game
+    eq "unit: exit status" 0 "$RC"
+    st_eq .job_id "$id"
+    [ ! -e "$RUN/request.json" ] || bad "the unit should consume its request"
+}
+
+# MatchZy answering after LinuxGSM's update restart means the plugins are
+# loaded: then humans count as on any re-check.
+test_match_guard_plugin_restart_with_humans_after_an_update() {
+    echo 2000 >"$FAKE/remote_build"
+    touch "$FAKE/strip_gameinfo"
+    mid_job_match update none 4
+    helper game
+    eq "exit status" 75 "$RC"
+    eq "calls" 'check-update,update,' "$(calls)"
+    has "$RUN/state.json" "4 human player(s) connected"
+    has "$RUN/state.json" "WITHOUT its plugins"
+}
+
+# No new build, gameinfo.gi stripped under a running server (a hand-run
+# validate): nothing restarted it, so the restart gets the strict rule.
+test_match_guard_plugin_restart_without_an_update_is_strict() {
+    local how
+    for how in humans stale rcon_down; do
+        setup
+        sed -i '/csgo\/addons\/metamod/d' "$CSGO/gameinfo.gi"
+        case $how in
+            humans) mid_job_match check-update none 4 ;;
+            stale)
+                printf '#!/usr/bin/env bash\nprintf %q "$(($(date +%%s) - 1000))" >%q\n' \
+                    '{"written_at": %s, "rcon_ok": true, "gamestate": "none", "humans": 0}\n' \
+                    "$RUN/match-state.json" >"$FAKE/hook_check-update"
+                chmod +x "$FAKE/hook_check-update"
+                ;;
+            rcon_down) mid_job_match check-update null null false ;;
+        esac
+        helper game
+        eq "$how: exit status" 75 "$RC"
+        eq "$how: calls" 'check-update,' "$(calls)"
+        has "$RUN/state.json" "gameinfo.gi is repaired on disk"
+        grep -q 'csgo/addons/metamod' "$CSGO/gameinfo.gi" || bad "$how: gameinfo.gi was not repaired"
+    done
+}
+
+# GS_UPDATE_FORCE=1 (`force-update`): no check-update step (force-update
+# stops the server whatever the build), but the strict re-check right
+# before it.
+test_match_guard_force_update_path() {
+    EXTRA_ENV='GS_UPDATE_FORCE=1' helper game
+    eq "exit status" 0 "$RC"
+    eq "calls" 'force-update,' "$(calls)"
+    has "$OUT" "- run LinuxGSM force-update"
+    : >"$FAKE/calls"
+    # A match loaded while update-lgsm ran (all, forced game update): the
+    # re-check before the stop refuses; force-update never runs.
+    mid_job_match update-lgsm live 10
+    EXTRA_ENV='GS_UPDATE_FORCE=1' helper all
+    eq "all: exit status" 75 "$RC"
+    eq "all: calls" 'update-lgsm,' "$(calls)"
 }
 
 # No fresh reading from the agent is "unknown": refused unless --force.

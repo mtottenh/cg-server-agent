@@ -58,15 +58,20 @@
 # the match guard refused), 78 not configured (no /etc/portal/gs-update.conf
 # — how non-LGSM hosts opt out).
 #
-# Test/dev overrides (environment; the systemd unit passes none):
-#   GS_UPDATE_CONF, GS_UPDATE_RUN_DIR, GS_UPDATE_STATE_DIR, GS_UPDATE_SNIPPET,
-#   GS_UPDATE_OVERRIDES, GS_UPDATE_LGSM_DIRECT=1 (no runuser: run LGSM and
-#   touch the tree as the current user), GS_UPDATE_AGENT_USER,
-#   GS_UPDATE_GITHUB_API, GS_UPDATE_MMS_URL, GS_UPDATE_VERIFY_POLL,
-#   GS_UPDATE_PUMP_INTERVAL, GS_UPDATE_LGSM_TIMEOUT (one bound for every
-#   LinuxGSM command), GS_UPDATE_LOCK_WAIT, GS_UPDATE_CACHE_TTL,
-#   GS_UPDATE_NO_SYSLOG=1, GS_UPDATE_FORCE=1 (game/all: `force-update`
-#   instead of `update`).
+# Environment knobs (the systemd unit passes none): GS_UPDATE_FORCE=1
+# (game/all: `force-update` instead of `update`), GS_UPDATE_VERIFY_POLL,
+# GS_UPDATE_PUMP_INTERVAL, GS_UPDATE_LGSM_TIMEOUT (one bound for every
+# LinuxGSM command), GS_UPDATE_LOCK_WAIT, GS_UPDATE_CACHE_TTL,
+# GS_UPDATE_NO_SYSLOG=1.
+#
+# Test-only overrides, honoured ONLY in the copy tests/helper/run.sh makes
+# with TEST_MODE patched to 1 (never from the environment of a production
+# run — `sudo -E` must not be able to move the run directory, the cgroup
+# check or the runuser boundary): GS_UPDATE_CONF, GS_UPDATE_RUN_DIR,
+# GS_UPDATE_STATE_DIR, GS_UPDATE_SNIPPET, GS_UPDATE_OVERRIDES,
+# GS_UPDATE_LGSM_DIRECT=1 (no runuser: run LGSM and touch the tree as the
+# current user), GS_UPDATE_AGENT_USER, GS_UPDATE_GITHUB_API,
+# GS_UPDATE_MMS_URL, GS_UPDATE_CGROUP_FILE.
 
 set -uo pipefail
 umask 022
@@ -78,24 +83,38 @@ export LC_ALL=C
 readonly PROG=portal-gs-update
 readonly EX_FAILED=1 EX_ROLLED_BACK=3 EX_USAGE=64 EX_BADREQ=65 EX_DEP=69 EX_BUSY=75 EX_CONFIG=78
 
-CONF=${GS_UPDATE_CONF:-/etc/portal/gs-update.conf}
-RUN_DIR=${GS_UPDATE_RUN_DIR:-/run/portal-gs-update}
-STATE_DIR=${GS_UPDATE_STATE_DIR:-/var/lib/portal-gs-update}
-SNIPPET=${GS_UPDATE_SNIPPET:-/etc/portal/agent/matchzy_portal.cfg}
-OVERRIDES=${GS_UPDATE_OVERRIDES:-/etc/portal/agent/matchzy_overrides.cfg}
-DIRECT=${GS_UPDATE_LGSM_DIRECT:-0}
-GITHUB_API=${GS_UPDATE_GITHUB_API:-https://api.github.com}
-MMS_LATEST_URL=${GS_UPDATE_MMS_URL:-https://mms.alliedmods.net/mmsdrop/2.0/mmsource-latest-linux}
+# 0 in production. tests/helper/run.sh runs a copy with this line set to 1.
+readonly TEST_MODE=0
+if [ "$TEST_MODE" = 1 ]; then
+    CONF=${GS_UPDATE_CONF:-/etc/portal/gs-update.conf}
+    RUN_DIR=${GS_UPDATE_RUN_DIR:-/run/portal-gs-update}
+    STATE_DIR=${GS_UPDATE_STATE_DIR:-/var/lib/portal-gs-update}
+    SNIPPET=${GS_UPDATE_SNIPPET:-/etc/portal/agent/matchzy_portal.cfg}
+    OVERRIDES=${GS_UPDATE_OVERRIDES:-/etc/portal/agent/matchzy_overrides.cfg}
+    DIRECT=${GS_UPDATE_LGSM_DIRECT:-0}
+    AGENT_USER=${GS_UPDATE_AGENT_USER:-portal-agent}
+    GITHUB_API=${GS_UPDATE_GITHUB_API:-https://api.github.com}
+    MMS_LATEST_URL=${GS_UPDATE_MMS_URL:-https://mms.alliedmods.net/mmsdrop/2.0/mmsource-latest-linux}
+    CGROUP_FILE=${GS_UPDATE_CGROUP_FILE:-/proc/self/cgroup}
+else
+    CONF=/etc/portal/gs-update.conf
+    RUN_DIR=/run/portal-gs-update
+    STATE_DIR=/var/lib/portal-gs-update
+    SNIPPET=/etc/portal/agent/matchzy_portal.cfg
+    OVERRIDES=/etc/portal/agent/matchzy_overrides.cfg
+    DIRECT=0
+    AGENT_USER=portal-agent
+    GITHUB_API=https://api.github.com
+    MMS_LATEST_URL=https://mms.alliedmods.net/mmsdrop/2.0/mmsource-latest-linux
+    # Where the helper sees which cgroup it runs in: `--unit` is trusted
+    # only inside portal-gs-update@<op>.service.
+    CGROUP_FILE=/proc/self/cgroup
+fi
+readonly CONF RUN_DIR STATE_DIR SNIPPET OVERRIDES DIRECT AGENT_USER GITHUB_API MMS_LATEST_URL CGROUP_FILE
 VERIFY_POLL=${GS_UPDATE_VERIFY_POLL:-2}
 PUMP_INTERVAL=${GS_UPDATE_PUMP_INTERVAL:-1}
 LGSM_TIMEOUT=${GS_UPDATE_LGSM_TIMEOUT:-}
 LOCK_WAIT=${GS_UPDATE_LOCK_WAIT:-30}
-AGENT_USER=${GS_UPDATE_AGENT_USER:-portal-agent}
-# Where the helper sees which cgroup it runs in: `--unit` is trusted only
-# inside portal-gs-update@<op>.service. Deliberately not overridable from
-# the environment (`sudo -E` would make it so); tests/helper/run.sh runs a
-# copy with this one line patched.
-readonly CGROUP_FILE=/proc/self/cgroup
 CACHE_TTL=${GS_UPDATE_CACHE_TTL:-600}
 FORCE=${GS_UPDATE_FORCE:-0}
 
@@ -428,7 +447,7 @@ now_iso() { date -u +%FT%TZ; }
 # like request.json (read_untrusted) and every field is checked.
 match_state() {
     local copy="$WORK/match-state.json" at rok gs humans age
-    MATCH_VERDICT=unknown MATCH_WHY=missing
+    MATCH_VERDICT=unknown MATCH_WHY=missing MATCH_HUMANS=''
     if ! read_untrusted "$RUN_DIR/match-state.json" 4096 >"$copy" 2>/dev/null \
         || ! jq -e 'type == "object"' "$copy" >/dev/null 2>&1; then
         MATCH_REASON="no match state from the agent ($RUN_DIR/match-state.json missing or unreadable; is portal-server-agent >= 0.4.0 running?)"
@@ -439,6 +458,7 @@ match_state() {
     gs=$(jq -r '.gamestate | strings' "$copy" 2>/dev/null)
     humans=$(jq -r '.humans | numbers | floor' "$copy" 2>/dev/null)
     rm -f -- "$copy"
+    MATCH_HUMANS=$humans
     if ! [[ $at =~ ^[0-9]{1,12}$ ]]; then
         MATCH_WHY=bad_timestamp
         MATCH_REASON="the agent's match state has no valid timestamp"
@@ -516,11 +536,18 @@ match_guard() {
 # does answer, the plugins are loaded after all and the strict rule applies
 # (gamestate none AND no humans).
 # Refused: the job ends `failed` with the reason, exit 75. Never returns then.
+# The `restarted` exception: a fresh reading that MatchZy cannot answer, and
+# nobody human on the server (humans unknown is fine: RCON down says none).
+relaxed_ok() {
+    case $MATCH_WHY in rcon_down | no_gamestate) ;; *) return 1 ;; esac
+    ! { [[ $MATCH_HUMANS =~ ^[0-9]{1,4}$ ]] && [ "$MATCH_HUMANS" -gt 0 ]; }
+}
+
 match_recheck() { # match_recheck strict|restarted <what> [what a refusal leaves behind]
     local mode=$1 what=$2 left=${3:-the server was not stopped}
     [ "$GUARDED" = 1 ] || return 0
     match_state
-    if [ "$MATCH_VERDICT" = idle ] || { [ "$mode" = restarted ] && { [ "$MATCH_WHY" = rcon_down ] || [ "$MATCH_WHY" = no_gamestate ]; }; }; then
+    if [ "$MATCH_VERDICT" = idle ] || { [ "$mode" = restarted ] && relaxed_ok; }; then
         log "match guard: $MATCH_REASON - $what"
         return 0
     fi
@@ -1720,7 +1747,8 @@ op_lgsm() {
 game_update_cmd() { if [ "$FORCE" = 1 ]; then echo force-update; else echo update; fi; }
 
 op_game() {
-    local before_build after_build update_rc=0 skip_update=0 lgsm_restarted
+    local before_build after_build update_rc=0 skip_update=0 lgsm_restarted maybe_down start_rc
+    local UPDATE_MARK_INODE=0 UPDATE_MARK_OFF=0 STARTED_FRESH=0 UP_NOTE=''
     st '.before = $v' --argjson v "$(installed_versions)"
     before_build=$(ver_cs2)
     if [ "$GUARDED" = 1 ] && [ "$FORCE" != 1 ]; then
@@ -1737,6 +1765,7 @@ op_game() {
     if [ "$skip_update" != 1 ]; then
         # Where the console stands before LinuxGSM may restart the server.
         console_mark
+        UPDATE_MARK_INODE=$MARK_INODE UPDATE_MARK_OFF=$MARK_OFF
         phase game-update
         match_recheck strict "run LinuxGSM $(game_update_cmd) (it stops the server when there is a new build)"
         # LinuxGSM stops and restarts the server itself around an update — if
@@ -1754,28 +1783,62 @@ op_game() {
         finish failed "could not repair the Metamod search path in gameinfo.gi"
     fi
     after_build=$(ver_cs2)
-    # Did LinuxGSM restart the server in this run? `update` does when it
-    # installed a new build, `force-update` always.
-    lgsm_restarted=0
-    if [ "$skip_update" != 1 ] && [ "$update_rc" -eq 0 ] \
-        && { [ "$before_build" != "$after_build" ] || [ "$FORCE" = 1 ]; }; then
-        lgsm_restarted=1
+    # Did LinuxGSM take the old server process down in this run? `update`
+    # stops it before it installs a new build — whatever its exit status
+    # afterwards (warnings: 3, our timeout: 124) — and `force-update`
+    # always does. Same build and a non-zero status: it may have, or not.
+    lgsm_restarted=0 maybe_down=0
+    if [ "$skip_update" != 1 ]; then
+        if [ "$before_build" != "$after_build" ] || { [ "$FORCE" = 1 ] && [ "$update_rc" -eq 0 ]; }; then
+            lgsm_restarted=1
+        fi
+        if [ "$lgsm_restarted" = 1 ] || [ "$update_rc" -ne 0 ] || [ "$FORCE" = 1 ]; then
+            maybe_down=1
+        fi
     fi
-    if [ "$GAMEINFO_PATCHED" = 1 ]; then
-        # The Metamod line was missing: whatever is running (after LinuxGSM's
+    if [ "$maybe_down" = 1 ]; then
+        # LinuxGSM may have left it stopped (a failed or timed-out update, or
+        # it was not running before the run): `start` brings it up — on the
+        # repaired gameinfo.gi — and does nothing to a running server. Not a
+        # stop or restart, so not guarded.
+        phase start
+        console_mark
+        start_rc=0
+        run_lgsm start || start_rc=$?
+        if [ "$start_rc" -eq 0 ] && ! start_was_noop; then
+            UP_NOTE='the server was found stopped and was started'
+            STARTED_FRESH=1
+        elif [ "$start_rc" -eq 0 ] || grep -qi 'already running' "$WORK/lgsm.out" 2>/dev/null; then
+            STARTED_FRESH=0
+        else
+            st '.after = $v' --argjson v "$(installed_versions)"
+            finish failed "LinuxGSM $(game_update_cmd) exited with status $update_rc; starting the server afterwards FAILED - the server is STOPPED"
+        fi
+        TX_STAGE=started
+    fi
+    if [ "${STARTED_FRESH:-0}" = 1 ]; then
+        # Started on the files as they are now: nothing more to restart.
+        st '.restarted = true'
+        phase verify
+        if ! verify_stack; then
+            st '.after = $v' --argjson v "$(installed_versions)"
+            finish failed "$UP_NOTE, but: $VERIFY_ERR"
+        fi
+    elif [ "$GAMEINFO_PATCHED" = 1 ]; then
+        # The Metamod line was missing: the running server (after LinuxGSM's
         # restart, or since before this run) has no plugin stack, or will not
         # after its next start. One more restart, on the repaired file.
         phase restart
         if [ "$lgsm_restarted" = 1 ]; then
             # LinuxGSM's update just restarted the server on the stripped file.
             match_recheck restarted "restart the server to load the plugin stack" \
-                "LinuxGSM's update had already restarted it: it runs the new build WITHOUT its plugins until someone restarts it (a later run with the same build will not)"
+                "LinuxGSM's update had already restarted it: it is running the new build WITHOUT its plugins until someone restarts it (a later run with the same build will not)"
         else
             # Nothing restarted the server: it may well have its plugins
             # loaded (the file was stripped under a running server). The
             # repaired file is picked up at its next restart.
             match_recheck strict "restart the server to load the plugin stack" \
-                "gameinfo.gi is repaired on disk and takes effect at the server's next restart"
+                "it is still running; gameinfo.gi is repaired on disk and takes effect at the server's next restart"
         fi
         console_mark
         run_lgsm restart || log "WARNING: restart exited non-zero"
@@ -1787,22 +1850,27 @@ op_game() {
             finish failed "$VERIFY_ERR"
         fi
     elif [ "$lgsm_restarted" = 1 ]; then
-        # gameinfo.gi intact: LinuxGSM's own restart loaded the plugin stack.
+        # gameinfo.gi intact and the server running: LinuxGSM's own restart
+        # loaded the plugin stack (console checked from before `update`).
         # Restarting again would only cost players another reconnect.
         log "LinuxGSM restarted the server on the new build with gameinfo.gi intact - not restarting again"
+        MARK_INODE=$UPDATE_MARK_INODE MARK_OFF=$UPDATE_MARK_OFF
         st '.restarted = true'
         phase verify
         if ! verify_stack; then
             st '.after = $v' --argjson v "$(installed_versions)"
             finish failed "$VERIFY_ERR"
         fi
+    elif [ "$skip_update" != 1 ] && [ "$update_rc" -ne 0 ]; then
+        log "LinuxGSM $(game_update_cmd) failed without installing a build; the server is still running and gameinfo.gi is intact - not restarting"
+        record_block_state
     else
         log "no new build and gameinfo.gi intact - not restarting"
         record_block_state
     fi
     st '.after = $v' --argjson v "$(installed_versions)"
     if [ "$update_rc" -ne 0 ]; then
-        finish failed "LinuxGSM $(game_update_cmd) exited with status $update_rc"
+        finish failed "LinuxGSM $(game_update_cmd) exited with status $update_rc${UP_NOTE:+; $UP_NOTE}"
     fi
     finish succeeded
 }

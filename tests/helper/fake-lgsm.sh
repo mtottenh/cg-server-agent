@@ -16,6 +16,7 @@
 #   fake/lock_cfg         `mods-update` makes csgo/cfg read-only
 #   fake/slow_check       `check-update` takes this many seconds
 #   fake/update_rc        exit status of `update`
+#   fake/start_rc         `start` fails with this status and starts nothing
 #   fake/hook_<command>   run (as a script) before <command> does anything —
 #                         the tests use it to change the agent's match state
 #                         while a job is under way
@@ -153,6 +154,10 @@ case ${1:-} in
         echo stopped >"$fake/running"
         ;;
     start)
+        if [ -e "$fake/start_rc" ]; then
+            echo "Error: start failed"
+            exit "$(cat "$fake/start_rc")"
+        fi
         if [ "$(cat "$fake/running" 2>/dev/null)" = running ]; then
             echo "cs2server is already running"
         else

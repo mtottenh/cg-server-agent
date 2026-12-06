@@ -66,7 +66,7 @@
 #   GS_UPDATE_PUMP_INTERVAL, GS_UPDATE_LGSM_TIMEOUT (one bound for every
 #   LinuxGSM command), GS_UPDATE_LOCK_WAIT, GS_UPDATE_CACHE_TTL,
 #   GS_UPDATE_NO_SYSLOG=1, GS_UPDATE_FORCE=1 (game/all: `force-update`
-#   instead of `update`), GS_UPDATE_CGROUP_FILE (instead of /proc/self/cgroup).
+#   instead of `update`).
 
 set -uo pipefail
 umask 022
@@ -92,8 +92,10 @@ LGSM_TIMEOUT=${GS_UPDATE_LGSM_TIMEOUT:-}
 LOCK_WAIT=${GS_UPDATE_LOCK_WAIT:-30}
 AGENT_USER=${GS_UPDATE_AGENT_USER:-portal-agent}
 # Where the helper sees which cgroup it runs in: `--unit` is trusted only
-# inside portal-gs-update@<op>.service.
-CGROUP_FILE=${GS_UPDATE_CGROUP_FILE:-/proc/self/cgroup}
+# inside portal-gs-update@<op>.service. Deliberately not overridable from
+# the environment (`sudo -E` would make it so); tests/helper/run.sh runs a
+# copy with this one line patched.
+readonly CGROUP_FILE=/proc/self/cgroup
 CACHE_TTL=${GS_UPDATE_CACHE_TTL:-600}
 FORCE=${GS_UPDATE_FORCE:-0}
 
@@ -426,7 +428,7 @@ now_iso() { date -u +%FT%TZ; }
 # like request.json (read_untrusted) and every field is checked.
 match_state() {
     local copy="$WORK/match-state.json" at rok gs humans age
-    MATCH_VERDICT=unknown MATCH_GS=''
+    MATCH_VERDICT=unknown MATCH_WHY=missing
     if ! read_untrusted "$RUN_DIR/match-state.json" 4096 >"$copy" 2>/dev/null \
         || ! jq -e 'type == "object"' "$copy" >/dev/null 2>&1; then
         MATCH_REASON="no match state from the agent ($RUN_DIR/match-state.json missing or unreadable; is portal-server-agent >= 0.4.0 running?)"
@@ -438,23 +440,27 @@ match_state() {
     humans=$(jq -r '.humans | numbers | floor' "$copy" 2>/dev/null)
     rm -f -- "$copy"
     if ! [[ $at =~ ^[0-9]{1,12}$ ]]; then
+        MATCH_WHY=bad_timestamp
         MATCH_REASON="the agent's match state has no valid timestamp"
         return
     fi
     age=$(($(date +%s) - at))
     if [ "$age" -gt "$MATCH_STATE_MAX_AGE" ] || [ "$age" -lt -60 ]; then
+        MATCH_WHY=stale
         MATCH_REASON="the agent's match state is stale (written ${age}s ago, limit ${MATCH_STATE_MAX_AGE}s; is portal-server-agent running?)"
         return
     fi
     if [ "$rok" != true ]; then
+        MATCH_WHY=rcon_down
         MATCH_REASON="the agent could not reach the server over RCON ${age}s ago"
         return
     fi
     if ! [[ $gs =~ ^[a-z_]{1,32}$ ]]; then
+        MATCH_WHY=no_gamestate
         MATCH_REASON="MatchZy did not report a gamestate ${age}s ago (plugin stack not loaded?)"
         return
     fi
-    MATCH_GS=$gs
+    MATCH_WHY=answered
     if [ "$gs" != none ]; then
         MATCH_VERDICT=busy
         MATCH_REASON="a match is loaded (MatchZy gamestate '$gs', ${age}s ago)"
@@ -502,17 +508,19 @@ match_guard() {
 # be stopped or restarted: a match can be loaded while SteamCMD or
 # update-lgsm runs. <what> says what would happen. `strict`: anything but
 # idle refuses. `restarted`: only for the restart that loads the plugin
-# stack right after THIS run's LinuxGSM `update` restarted the server (on a
-# stripped gameinfo.gi): then MatchZy normally cannot answer (no plugins, so
-# no match), and "no answer" — unknown — does not refuse. If MatchZy does
-# answer, the plugins are loaded after all and the strict rule applies
+# stack right after THIS run's LinuxGSM `update`/`force-update` restarted
+# the server on a stripped gameinfo.gi: then MatchZy cannot answer (no
+# plugins, so no match). A fresh, well-formed reading that says exactly
+# that — RCON not reachable yet, or no gamestate — does not refuse. A
+# missing, stale or malformed file proves nothing and refuses; if MatchZy
+# does answer, the plugins are loaded after all and the strict rule applies
 # (gamestate none AND no humans).
 # Refused: the job ends `failed` with the reason, exit 75. Never returns then.
 match_recheck() { # match_recheck strict|restarted <what> [what a refusal leaves behind]
     local mode=$1 what=$2 left=${3:-the server was not stopped}
     [ "$GUARDED" = 1 ] || return 0
     match_state
-    if [ "$MATCH_VERDICT" = idle ] || { [ "$mode" = restarted ] && [ -z "$MATCH_GS" ]; }; then
+    if [ "$MATCH_VERDICT" = idle ] || { [ "$mode" = restarted ] && { [ "$MATCH_WHY" = rcon_down ] || [ "$MATCH_WHY" = no_gamestate ]; }; }; then
         log "match guard: $MATCH_REASON - $what"
         return 0
     fi
@@ -1712,7 +1720,7 @@ op_lgsm() {
 game_update_cmd() { if [ "$FORCE" = 1 ]; then echo force-update; else echo update; fi; }
 
 op_game() {
-    local before_build after_build update_rc=0 skip_update=0
+    local before_build after_build update_rc=0 skip_update=0 lgsm_restarted
     st '.before = $v' --argjson v "$(installed_versions)"
     before_build=$(ver_cs2)
     if [ "$GUARDED" = 1 ] && [ "$FORCE" != 1 ]; then
@@ -1727,6 +1735,8 @@ op_game() {
         fi
     fi
     if [ "$skip_update" != 1 ]; then
+        # Where the console stands before LinuxGSM may restart the server.
+        console_mark
         phase game-update
         match_recheck strict "run LinuxGSM $(game_update_cmd) (it stops the server when there is a new build)"
         # LinuxGSM stops and restarts the server itself around an update — if
@@ -1744,11 +1754,19 @@ op_game() {
         finish failed "could not repair the Metamod search path in gameinfo.gi"
     fi
     after_build=$(ver_cs2)
-    if [ "$GAMEINFO_PATCHED" = 1 ] || [ "$before_build" != "$after_build" ]; then
-        # LinuxGSM restarts the server itself after an update, but with the
-        # stripped gameinfo.gi; one more restart loads the plugin stack.
+    # Did LinuxGSM restart the server in this run? `update` does when it
+    # installed a new build, `force-update` always.
+    lgsm_restarted=0
+    if [ "$skip_update" != 1 ] && [ "$update_rc" -eq 0 ] \
+        && { [ "$before_build" != "$after_build" ] || [ "$FORCE" = 1 ]; }; then
+        lgsm_restarted=1
+    fi
+    if [ "$GAMEINFO_PATCHED" = 1 ]; then
+        # The Metamod line was missing: whatever is running (after LinuxGSM's
+        # restart, or since before this run) has no plugin stack, or will not
+        # after its next start. One more restart, on the repaired file.
         phase restart
-        if [ "$before_build" != "$after_build" ]; then
+        if [ "$lgsm_restarted" = 1 ]; then
             # LinuxGSM's update just restarted the server on the stripped file.
             match_recheck restarted "restart the server to load the plugin stack" \
                 "LinuxGSM's update had already restarted it: it runs the new build WITHOUT its plugins until someone restarts it (a later run with the same build will not)"
@@ -1762,6 +1780,16 @@ op_game() {
         console_mark
         run_lgsm restart || log "WARNING: restart exited non-zero"
         TX_STAGE=started
+        st '.restarted = true'
+        phase verify
+        if ! verify_stack; then
+            st '.after = $v' --argjson v "$(installed_versions)"
+            finish failed "$VERIFY_ERR"
+        fi
+    elif [ "$lgsm_restarted" = 1 ]; then
+        # gameinfo.gi intact: LinuxGSM's own restart loaded the plugin stack.
+        # Restarting again would only cost players another reconnect.
+        log "LinuxGSM restarted the server on the new build with gameinfo.gi intact - not restarting again"
         st '.restarted = true'
         phase verify
         if ! verify_stack; then

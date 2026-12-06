@@ -157,20 +157,27 @@ re-check: the job ends `failed` with `match guard: did not …: <reason>;
   build. No new build: `update` is never run. A new build (or no answer):
   the guard is asked again, then `update` runs. Refused: the server was not
   stopped;
-- `game`, before the helper's own restart that loads the plugin stack (when
-  `gameinfo.gi` had lost the Metamod line):
-  - if this run's `update` installed a new build, LinuxGSM has **already
-    restarted** the server, on the stripped file. MatchZy normally cannot
-    answer then (no plugins, no match), and that "unknown" does not
-    withhold the restart. If MatchZy does answer, the plugins are loaded
-    after all and the strict rule applies: gamestate `none` and no humans.
-    Refused here, the server keeps running the new build **without its
-    plugins** until someone restarts it — a later run sees the same build
-    and a repaired file and does not restart it;
-  - if nothing restarted the server (no new build; the file was stripped
-    under a running server, e.g. by a hand-run `validate`), the strict rule
-    applies. Refused, the file is repaired on disk and takes effect at the
-    server's next restart.
+- `game`, after LinuxGSM's update: when this run's `update` installed a new
+  build (or `force-update` ran, which always restarts), LinuxGSM has
+  **already restarted** the server.
+  - `gameinfo.gi` intact: that restart loaded the plugin stack. The helper
+    checks the console for it and does **not** restart again (no re-check
+    needed: nothing more is stopped).
+  - `gameinfo.gi` had lost the Metamod line: the server now runs without
+    its plugins, and the helper restarts it once more on the repaired file.
+    Before that, a **fresh, well-formed** reading saying MatchZy cannot
+    answer (RCON not reachable yet, or no gamestate) lets it through — no
+    plugins, no match. A missing, stale or malformed file refuses, and if
+    MatchZy does answer, the plugins are loaded after all and the strict
+    rule applies: gamestate `none` and no humans. Refused, the server keeps
+    running the new build **without its plugins** until someone restarts it
+    — a later run sees the same build and a repaired file and does not
+    restart it;
+- `game`, when nothing restarted the server but `gameinfo.gi` had lost the
+  Metamod line (no new build; the file was stripped under a running server,
+  e.g. by a hand-run `validate`): the strict rule before the restart.
+  Refused, the file is repaired on disk and takes effect at the server's
+  next restart.
 
 **What is left** (documented residuals, not fixed):
 
@@ -194,7 +201,7 @@ every re-check, and says so in the log. (It is unrelated to
 `force-update`.) Jobs the agent starts (`--unit`, honoured only when the
 helper runs inside `portal-gs-update@<op>.service`, as `/proc/self/cgroup`
 shows — environment variables like `INVOCATION_ID` can be inherited, the
-cgroup cannot) are not guarded by the helper: the portal gates those before
+cgroup cannot, and the path is fixed: no environment variable changes it) are not guarded by the helper: the portal gates those before
 it sends `update_start` (live or imminent reservation, humans connected,
 with an admin override), and the helper does not second-guess that.
 `--unit` anywhere else (typed by hand) is a manual run: guarded, and it

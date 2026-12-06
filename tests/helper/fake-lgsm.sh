@@ -24,7 +24,8 @@
 #                         looks like the tmux server, then hangs
 #
 # Like LinuxGSM: `start` on a running server does nothing, and `update`
-# stops the server only when there is an update.
+# stops (and restarts) the server only when there is an update;
+# `force-update` always does.
 #                         (the helper's snapshots: a disk that lost them)
 #
 # Every call is appended to fake/calls.
@@ -68,6 +69,14 @@ boot() { # what CS2 prints when it starts with the files as they are now
     } >>"$console"
 }
 
+# Like LinuxGSM: an update that changed something restarts a server that
+# was running (stop, update, start).
+restart_if_running() {
+    if [ "$(cat "$fake/running" 2>/dev/null)" = running ]; then
+        boot
+    fi
+}
+
 case ${1:-} in
     check-update)
         printf '\033[32mChecking for update\033[0m\n'
@@ -104,6 +113,10 @@ case ${1:-} in
                 sed -i '/csgo\/addons\/metamod/d' "$csgo/gameinfo.gi"
             fi
             echo "Update complete"
+            restart_if_running
+        elif [ "$1" = force-update ]; then
+            echo "Forced update: reinstalled"
+            restart_if_running
         else
             echo "No update available"
         fi

@@ -11,11 +11,22 @@
 set -uo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-HELPER=${HELPER:-$here/../../dist/gs-update/portal-gs-update}
+REAL_HELPER=${HELPER:-$here/../../dist/gs-update/portal-gs-update}
 FILTER=${1:-}
 TOKEN='tok_SUPERSECRET_demo_token_0123456789'
 BASE=$(mktemp -d "${TMPDIR:-/tmp}/gs-update-test.XXXXXX")
 [ "${KEEP:-0}" = 1 ] || trap 'rm -rf "$BASE"' EXIT
+
+# The helper honours `--unit` only inside its unit's cgroup, read from a
+# path production never lets the environment change. The tests run a copy
+# with that one line pointed at $GS_UPDATE_CGROUP_FILE (one per test tree).
+HELPER="$BASE/portal-gs-update"
+sed 's|^readonly CGROUP_FILE=/proc/self/cgroup$|readonly CGROUP_FILE=${GS_UPDATE_CGROUP_FILE:?}|' "$REAL_HELPER" >"$HELPER"
+chmod +x "$HELPER"
+if cmp -s "$REAL_HELPER" "$HELPER"; then
+    echo "run.sh: could not patch CGROUP_FILE in $REAL_HELPER" >&2
+    exit 1
+fi
 
 DEMO_BEGIN='// BEGIN ANSIBLE MANAGED — portal demo upload'
 DEMO_END='// END ANSIBLE MANAGED — portal demo upload'
@@ -1490,7 +1501,7 @@ test_match_guard_lets_an_idle_server_update() {
     match_state none 0
     helper game
     eq "exit status" 0 "$RC"
-    eq "calls" 'check-update,update,restart,' "$(calls)"
+    eq "calls" 'check-update,update,' "$(calls)"
     has "$OUT" "match guard: no match loaded and no humans connected"
     st_eq .status succeeded
 }
@@ -1685,7 +1696,7 @@ test_match_guard_force_overrides_unknown_and_busy() {
     helper --force game
     eq "unknown: exit status" 0 "$RC"
     has "$OUT" "proceeding anyway (--force)"
-    eq "calls" 'check-update,update,restart,' "$(calls)"
+    eq "calls" 'check-update,update,' "$(calls)"
     : >"$FAKE/calls"
     match_state live 10
     helper --force mods
@@ -1722,6 +1733,108 @@ test_force_flag_is_parsed_strictly() {
     eq "unknown flag" 64 "$RC"
     helper --force --unit game
     eq "both flags" 0 "$RC"
+}
+
+# A new build on an intact gameinfo.gi: LinuxGSM's own restart loaded the
+# plugins; the helper verifies that and does not restart again — whatever
+# the agent's file says by then (probes c, c2: stale, removed).
+test_match_guard_new_build_intact_gameinfo_no_second_restart() {
+    local how
+    for how in fresh stale missing; do
+        setup
+        echo 2000 >"$FAKE/remote_build"
+        case $how in
+            stale)
+                printf '#!/usr/bin/env bash\nprintf %q "$(($(date +%%s) - 1000))" >%q\n' \
+                    '{"written_at": %s, "rcon_ok": true, "gamestate": "none", "humans": 0}\n' \
+                    "$RUN/match-state.json" >"$FAKE/hook_update"
+                chmod +x "$FAKE/hook_update"
+                ;;
+            missing)
+                printf '#!/usr/bin/env bash\nrm -f %q\n' "$RUN/match-state.json" >"$FAKE/hook_update"
+                chmod +x "$FAKE/hook_update"
+                ;;
+        esac
+        helper game
+        eq "$how: exit status" 0 "$RC"
+        eq "$how: calls" 'check-update,update,' "$(calls)"
+        st_eq .restarted true
+        st_eq .load.matchzy true
+        st_eq .after.cs2_build 2000
+        has "$OUT" "not restarting again"
+    done
+}
+
+# After LinuxGSM restarted the server on a stripped gameinfo.gi, only a
+# FRESH reading that MatchZy cannot answer lets the plugin restart through;
+# a missing, stale or malformed file refuses.
+test_match_guard_plugin_restart_needs_a_fresh_reading() {
+    local how
+    for how in stale missing bad_timestamp; do
+        setup
+        echo 2000 >"$FAKE/remote_build"
+        touch "$FAKE/strip_gameinfo"
+        case $how in
+            stale)
+                printf '#!/usr/bin/env bash\nprintf %q "$(($(date +%%s) - 1000))" >%q\n' \
+                    '{"written_at": %s, "rcon_ok": false, "gamestate": null, "humans": null}\n' \
+                    "$RUN/match-state.json" >"$FAKE/hook_update"
+                ;;
+            missing) printf '#!/usr/bin/env bash\nrm -f %q\n' "$RUN/match-state.json" >"$FAKE/hook_update" ;;
+            bad_timestamp)
+                printf '#!/usr/bin/env bash\necho %q >%q\n' \
+                    '{"written_at": "soon", "rcon_ok": false, "gamestate": null, "humans": null}' \
+                    "$RUN/match-state.json" >"$FAKE/hook_update"
+                ;;
+        esac
+        chmod +x "$FAKE/hook_update"
+        helper game
+        eq "$how: exit status" 75 "$RC"
+        eq "$how: calls" 'check-update,update,' "$(calls)"
+        has "$RUN/state.json" "WITHOUT its plugins"
+    done
+    # MatchZy not answering, freshly reported: through.
+    setup
+    echo 2000 >"$FAKE/remote_build"
+    touch "$FAKE/strip_gameinfo"
+    mid_job_match update null 0
+    helper game
+    eq "no gamestate: exit status" 0 "$RC"
+    eq "no gamestate: calls" 'check-update,update,restart,' "$(calls)"
+}
+
+# force-update restarts the server even on the same build: with a stripped
+# gameinfo.gi that is LinuxGSM's restart, so the plugin restart gets the
+# `restarted` rule, not the strict one.
+test_match_guard_force_update_with_stripped_gameinfo() {
+    sed -i '/csgo\/addons\/metamod/d' "$CSGO/gameinfo.gi"
+    mid_job_match force-update null null false
+    EXTRA_ENV='GS_UPDATE_FORCE=1' helper game
+    eq "rcon down: exit status" 0 "$RC"
+    eq "rcon down: calls" 'force-update,restart,' "$(calls)"
+    st_eq .load.matchzy true
+
+    setup
+    sed -i '/csgo\/addons\/metamod/d' "$CSGO/gameinfo.gi"
+    mid_job_match force-update live 2
+    EXTRA_ENV='GS_UPDATE_FORCE=1' helper game
+    eq "match: exit status" 75 "$RC"
+    eq "match: calls" 'force-update,' "$(calls)"
+    has "$RUN/state.json" "WITHOUT its plugins"
+}
+
+# Probe E: the production helper ignores GS_UPDATE_CGROUP_FILE — a crafted
+# cgroup file passed through `sudo -E` does not make `--unit` trusted.
+test_cgroup_path_cannot_be_overridden_in_production() {
+    local id=0b0e3c5e-7f0a-4c1d-9b7e-1a2b3c4d5e6f
+    match_state live 10
+    echo '0::/portal-gs-update@game.service' >"$T/fakecg"
+    echo "{\"job_id\": \"$id\", \"operation\": \"game\", \"trigger\": \"portal\", \"created_at\": $(date +%s)}" >"$RUN/request.json"
+    HELPER=$REAL_HELPER EXTRA_ENV="GS_UPDATE_CGROUP_FILE=$T/fakecg" helper --unit game
+    eq "exit status" 75 "$RC"
+    eq "calls" '' "$(calls)"
+    has "$OUT" "treated as a manual run"
+    [ -e "$RUN/request.json" ] || bad "the request was consumed"
 }
 
 # --- runner ------------------------------------------------------------------

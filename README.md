@@ -428,8 +428,11 @@ frame types, and never sends the new commands.
 `{ok: false, error: "refused: …"}`, anything containing `;` or control
 characters, and any command whose verb is portal-owned (`rcon_password`,
 `sv_password`, `tv_password`, `sv_rcon_*`, `matchzy_remote_*`,
-`matchzy_demo_upload_*`, `matchzy_loadmatch*`, `matchzy_loadbackup_url`,
-`logaddress_*`, `sv_downloadurl`, `host_writeconfig`), could hide another
+`matchzy_demo_upload_*`, `matchzy_loadmatch*`, `matchzy_loadbackup*`,
+`get5_loadmatch*`, `get5_loadbackup*`, `css_restore` (0.4.0+: loading a
+match or backup goes through `load_match`/`load_backup`, which also tell
+the update helper's match guard), `logaddress_*`, `sv_downloadurl`,
+`host_writeconfig`), could hide another
 command (`alias`, `exec`), or would end the process (`quit`, `exit`,
 `_restart`, `killserver`, `crash`). The portal applies the same rule first;
 this copy is defence in depth. `sv_password` stays refused here:

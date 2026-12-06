@@ -450,17 +450,23 @@ pub fn exec_refusal(command: &str) -> Option<String> {
         "rcon_password",
         "sv_password",
         "tv_password",
-        "matchzy_loadmatch_url",
-        "matchzy_loadmatch",
-        "matchzy_loadbackup_url",
         "sv_downloadurl",
         "host_writeconfig",
+        // Restores a match backup: the portal's `load_backup` (which also
+        // tells the update helper a match is on) is the only way.
+        "css_restore",
     ];
     const PORTAL_OWNED_PREFIXES: &[&str] = &[
         "sv_rcon_",
         "matchzy_remote_",
         "matchzy_demo_upload_",
         "logaddress_",
+        // Loading a match or a backup is the portal's (`load_match`,
+        // `load_backup`): MatchZy's own verbs and the get5-compatible ones.
+        "matchzy_loadmatch",
+        "matchzy_loadbackup",
+        "get5_loadmatch",
+        "get5_loadbackup",
     ];
     const NO_ESCAPE: &[&str] = &["alias", "exec"];
     const PROCESS: &[&str] = &["quit", "exit", "_restart", "killserver", "crash"];
@@ -788,6 +794,15 @@ mod tests {
             "matchzy_demo_upload_url https://evil",
             "matchzy_loadmatch_url https://evil",
             "logaddress_add 1.2.3.4:1234",
+            "matchzy_loadmatch match.json",
+            "matchzy_loadbackup backup.json",
+            "matchzy_loadbackup_url https://evil",
+            "css_restore 3",
+            "CSS_RESTORE 3",
+            "get5_loadmatch match.json",
+            "get5_loadmatch_url https://evil",
+            "get5_loadbackup backup.cfg",
+            "get5_loadbackup_url https://evil",
         ] {
             assert!(
                 exec_refusal(c).is_some_and(|r| r.contains("portal-owned")),

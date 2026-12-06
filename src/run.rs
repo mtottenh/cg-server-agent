@@ -280,7 +280,7 @@ async fn connect_and_serve(
             msg = stream.next() => {
                 match msg {
                     Some(Ok(Message::Text(text))) => {
-                        if let Some(reply) = handle_frame(config, updater, text.as_str()).await
+                        if let Some(reply) = handle_frame(config, updater, match_state, text.as_str()).await
                             && sink.send(Message::Text(reply.to_string().into())).await.is_err()
                         {
                             return Ok(());
@@ -497,6 +497,7 @@ fn console_quote(arg: &str) -> Result<String> {
 async fn handle_frame(
     config: &RunConfig,
     updater: &Updater,
+    match_state: &MatchStateFile,
     text: &str,
 ) -> Option<serde_json::Value> {
     let frame: CommandFrame = match serde_json::from_str(text) {
@@ -526,7 +527,7 @@ async fn handle_frame(
     }
     .to_owned();
     let start = std::time::Instant::now();
-    let result = execute_command(config, updater, frame).await;
+    let result = execute_command(config, updater, match_state, frame).await;
     let elapsed = start.elapsed();
     metrics::histogram!("agent_rcon_duration_seconds", "command" => command.clone())
         .record(elapsed.as_secs_f64());
@@ -623,6 +624,7 @@ async fn execute_update_command(updater: &Updater, frame: &CommandFrame) -> Resu
 async fn execute_command(
     config: &RunConfig,
     updater: &Updater,
+    match_state: &MatchStateFile,
     frame: CommandFrame,
 ) -> Result<String> {
     if matches!(
@@ -746,7 +748,13 @@ async fn execute_command(
     };
 
     tracing::info!(cmd = %frame.cmd, "executing");
-    rcon::exec(&config.rcon_addr, &config.rcon_password, &command).await
+    let output = rcon::exec(&config.rcon_addr, &config.rcon_password, &command).await?;
+    // A match is on from now: the update helper's match guard must see it
+    // before the next heartbeat would tell it.
+    if matches!(frame.cmd.as_str(), "load_match" | "load_backup") {
+        match_state.loading();
+    }
+    Ok(output)
 }
 
 #[cfg(test)]
@@ -908,6 +916,38 @@ mod tests {
             live_password_fingerprint(&config).await,
             Some(svpass::sha256_hex("x9k2m4p7q1"))
         );
+    }
+
+    #[tokio::test]
+    async fn a_loaded_match_is_recorded_for_the_update_helper_at_once() {
+        let (addr, _) = fake_rcon(|_| String::new(), true).await;
+        let config = config_for(addr);
+        let dir = std::env::temp_dir().join(format!("run-test-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let nowhere = dir.join("nowhere");
+        let updater = Updater::new(update::Paths {
+            conf: nowhere.join("conf"),
+            helper: nowhere.join("helper"),
+            run_dir: nowhere.join("run"),
+            state_dir: nowhere.join("state"),
+            overrides: nowhere.join("overrides"),
+            systemctl: nowhere.join("systemctl"),
+            agent_state_dir: nowhere.join("agent"),
+            proc_dir: nowhere.join("proc"),
+        });
+        let match_state = MatchStateFile::new(dir.join("match-state.json"));
+        let frame: CommandFrame = serde_json::from_str(
+            r#"{"id":"1","cmd":"load_match","args":{"url":"https://portal.example/m/1"}}"#,
+        )
+        .unwrap();
+        execute_command(&config, &updater, &match_state, frame)
+            .await
+            .unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join("match-state.json")).unwrap())
+                .unwrap();
+        assert_eq!(doc["gamestate"], "loading");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

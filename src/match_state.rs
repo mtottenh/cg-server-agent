@@ -10,11 +10,14 @@
 //! ```
 //!
 //! `gamestate` is `get5_status`'s, `null` when MatchZy did not answer;
-//! `humans` comes from the `players : N humans, …` line of CS2's `status`,
-//! `null` when there was none. Written on every heartbeat, and every 30 s by
-//! [`keep_fresh`] while no heartbeat does it (the portal is unreachable), so
-//! a stale file means the agent is not running — which the helper treats as
-//! "unknown". Replaced by rename; a failed write only costs freshness.
+//! `humans` comes from CS2's `status` ([`humans`]), `null` when it could not
+//! be told. Written on every heartbeat; by [`keep_fresh`] whenever nothing
+//! has written it for 40 s (the portal is unreachable); and as `"loading"`
+//! right after a `load_match`/`load_backup` ([`MatchStateFile::loading`]),
+//! so a match just loaded counts at once. A stale file means the agent is
+//! not running — which the helper treats as "unknown". Replaced by rename
+//! (one writer at a time, unique temp names); a failed write only costs
+//! freshness.
 
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -23,39 +26,80 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::rcon;
 
-/// How often the file is refreshed when no heartbeat has done it.
-const REFRESH: Duration = Duration::from_secs(30);
+/// How often [`keep_fresh`] looks whether the file needs refreshing.
+const TICK: Duration = Duration::from_secs(15);
+/// ... and refreshes it when nothing has written it for this long. With
+/// RCON's own timeouts the file is never more than ~55 s old while the agent
+/// runs (the helper's limit is 75 s).
+const REFRESH_AFTER: Duration = Duration::from_secs(40);
+/// After a `load_match`/`load_backup`, a reading of "no match" (or no
+/// answer) is reported as `"loading"` for this long: MatchZy may not have
+/// fetched the config yet, and a heartbeat that asked before the load must
+/// not overwrite it with "idle".
+const LOADING_GRACE: Duration = Duration::from_secs(60);
+pub const LOADING: &str = "loading";
+
+#[derive(Default)]
+struct Writes {
+    last: Option<Instant>,
+    loaded_at: Option<Instant>,
+    seq: u64,
+}
 
 pub struct MatchStateFile {
     path: PathBuf,
-    last_write: Mutex<Option<Instant>>,
+    /// Held across the whole write: one writer at a time.
+    writes: Mutex<Writes>,
 }
 
 impl MatchStateFile {
     pub fn new(path: PathBuf) -> Self {
         Self {
             path,
-            last_write: Mutex::new(None),
+            writes: Mutex::new(Writes::default()),
         }
     }
 
     /// Write what one look at the server showed. Silently does nothing on a
     /// host without the helper's run directory.
     pub fn record(&self, rcon_ok: bool, get5_status: Option<&Value>, status_output: Option<&str>) {
-        let Some(dir) = self.path.parent() else {
-            return;
-        };
-        if !dir.is_dir() {
+        let mut writes = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut doc = document(rcon_ok, get5_status, status_output, unix_now());
+        let loading = writes
+            .loaded_at
+            .is_some_and(|at| at.elapsed() < LOADING_GRACE);
+        if loading && rcon_ok && matches!(doc["gamestate"].as_str(), None | Some("none")) {
+            doc["gamestate"] = json!(LOADING);
+        }
+        self.write(&mut writes, &doc);
+    }
+
+    /// A match (or backup) was just loaded: say so now, not at the next
+    /// heartbeat.
+    pub fn loading(&self) {
+        let mut writes = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        writes.loaded_at = Some(Instant::now());
+        let doc = json!({
+            "written_at": unix_now(),
+            "rcon_ok": true,
+            "gamestate": LOADING,
+            "humans": null,
+        });
+        self.write(&mut writes, &doc);
+    }
+
+    fn write(&self, writes: &mut Writes, doc: &Value) {
+        if !self.enabled() {
             return;
         }
-        let doc = document(rcon_ok, get5_status, status_output, unix_now());
-        let tmp = self.path.with_extension("json.tmp");
+        writes.seq += 1;
+        let tmp =
+            self.path
+                .with_extension(format!("json.{}.{}.tmp", std::process::id(), writes.seq));
         let written = std::fs::write(&tmp, format!("{doc}\n"))
             .and_then(|()| std::fs::rename(&tmp, &self.path));
         match written {
-            Ok(()) => {
-                *self.last_write.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
-            }
+            Ok(()) => writes.last = Some(Instant::now()),
             Err(e) => {
                 let _ = std::fs::remove_file(&tmp);
                 tracing::debug!(error = %e, path = %self.path.display(), "could not write the match state");
@@ -63,11 +107,17 @@ impl MatchStateFile {
         }
     }
 
+    /// No helper run directory (not a LinuxGSM host): nobody reads it.
+    fn enabled(&self) -> bool {
+        self.path.parent().is_some_and(std::path::Path::is_dir)
+    }
+
     fn due(&self) -> bool {
-        self.last_write
+        self.writes
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_none_or(|at| at.elapsed() >= REFRESH + Duration::from_secs(15))
+            .last
+            .is_none_or(|at| at.elapsed() >= REFRESH_AFTER)
     }
 }
 
@@ -98,10 +148,14 @@ pub fn document(
     })
 }
 
-/// Humans connected, from the `players : 2 humans, 1 bots (12 max) …` line
-/// of CS2's `status`. `None` when there is no such line.
+/// Humans connected, from CS2's `status`: the humans count of the
+/// `players : 2 humans, 1 bots (12 max) …` line (bots, and GOTV if CS2
+/// counts it as one, are not humans); without that line, the rows of the
+/// player table (`id time ping loss state rate adr name` … `#end`) that are
+/// neither `BOT` nor the `[NoChan]` placeholder. `None` when there is
+/// neither.
 pub fn humans(status_output: &str) -> Option<u32> {
-    status_output.lines().find_map(|line| {
+    let from_summary = status_output.lines().find_map(|line| {
         let rest = line.trim_start().strip_prefix("players")?;
         let rest = rest.trim_start().strip_prefix(':')?.trim_start();
         let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
@@ -111,7 +165,33 @@ pub fn humans(status_output: &str) -> Option<u32> {
         } else {
             None
         }
-    })
+    });
+    from_summary.or_else(|| humans_from_table(status_output))
+}
+
+fn humans_from_table(status_output: &str) -> Option<u32> {
+    let mut lines = status_output.lines();
+    lines.find(|line| {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        cols.starts_with(&["id", "time", "ping", "loss", "state"]) && cols.contains(&"name")
+    })?;
+    let mut count = 0u32;
+    for line in lines {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        match cols.as_slice() {
+            [first, ..] if first.starts_with("#end") => break,
+            [id, time, ..] if id.chars().all(|c| c.is_ascii_digit()) => {
+                // A bot has `BOT` for its time (CS2 1.41) or its address.
+                let bot = time.eq_ignore_ascii_case("BOT")
+                    || cols.get(6).is_some_and(|a| a.eq_ignore_ascii_case("BOT"));
+                if !bot && *time != "[NoChan]" {
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(count)
 }
 
 /// Keep the file fresh while no heartbeat writes it (no portal connection,
@@ -122,9 +202,8 @@ pub async fn keep_fresh(
     rcon_password: String,
 ) {
     loop {
-        tokio::time::sleep(REFRESH).await;
-        // No helper run directory (not a LinuxGSM host): nobody reads it.
-        if !file.due() || !file.path.parent().is_some_and(std::path::Path::is_dir) {
+        tokio::time::sleep(TICK).await;
+        if !file.enabled() || !file.due() {
             continue;
         }
         match rcon::exec(&rcon_addr, &rcon_password, "get5_status").await {
@@ -170,6 +249,53 @@ players : 2 humans, 1 bots (12 max) (not hibernating) (unreserved)\n\
     }
 
     #[test]
+    fn humans_from_the_table_without_a_players_line() {
+        let table = "map : de_mirage\n\
+  id     time ping loss      state   rate adr name\n\
+65535 [NoChan]    0    0 challenging      0unknown ''\n\
+  0     BOT    0    0     active      0 BOT 'Kyle'\n\
+  1  00:10    0    0     active      0 BOT 'GOTV'\n\
+  2  05:23   31    0     active 786432 203.0.113.9:27005 'Player One'\n\
+  3  00:12   58    2     active 786432 198.51.100.4:27005 'BOT fan'\n\
+#end\n";
+        assert_eq!(humans(table), Some(2));
+        let empty = "  id     time ping loss      state   rate adr name\n#end\n";
+        assert_eq!(humans(empty), Some(0));
+        // The summary line wins when there is one.
+        assert_eq!(
+            humans(&format!("players : 5 humans, 0 bots (10 max)\n{table}")),
+            Some(5)
+        );
+    }
+
+    #[test]
+    fn a_load_is_recorded_at_once_and_not_overwritten_by_a_stale_idle() {
+        let dir = std::env::temp_dir().join(format!("match-state-test-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("match-state.json");
+        let read =
+            || -> Value { serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap() };
+        let file = MatchStateFile::new(path.clone());
+        file.loading();
+        assert_eq!(read()["gamestate"], "loading");
+        // A heartbeat that asked before MatchZy had the match.
+        file.record(
+            true,
+            Some(&json!({"gamestate": "none"})),
+            Some("players : 0 humans, 0 bots"),
+        );
+        assert_eq!(read()["gamestate"], "loading");
+        assert_eq!(read()["humans"], 0);
+        // What MatchZy says once it has it.
+        file.record(true, Some(&json!({"gamestate": "warmup"})), None);
+        assert_eq!(read()["gamestate"], "warmup");
+        // RCON down stays unknown, not "loading".
+        file.record(false, None, None);
+        assert_eq!(read()["gamestate"], Value::Null);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn document_shapes() {
         let idle = json!({"gamestate": "none", "matchid": ""});
         assert_eq!(
@@ -197,7 +323,11 @@ players : 2 humans, 1 bots (12 max) (not hibernating) (unreserved)\n\
             serde_json::from_str(&std::fs::read_to_string(dir.join("match-state.json")).unwrap())
                 .unwrap();
         assert_eq!(doc["gamestate"], "live");
-        assert!(!dir.join("match-state.json.tmp").exists());
+        let leftovers = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name() != "match-state.json")
+            .count();
+        assert_eq!(leftovers, 0);
         assert!(!file.due());
         std::fs::remove_dir_all(&dir).unwrap();
 

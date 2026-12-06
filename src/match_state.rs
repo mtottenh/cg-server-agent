@@ -151,8 +151,9 @@ pub fn document(
 /// Humans connected, from CS2's `status`: the humans count of the
 /// `players : 2 humans, 1 bots (12 max) …` line (bots, and GOTV if CS2
 /// counts it as one, are not humans); without that line, the rows of the
-/// player table (`id time ping loss state rate adr name` … `#end`) that are
-/// neither `BOT` nor the `[NoChan]` placeholder. `None` when there is
+/// player table (`id time ping loss state rate adr name` … `#end`) whose
+/// address is an `IPv4:port` — bots (`BOT`), GOTV/CSTV (no network
+/// address) and the `[NoChan]` placeholder have none. `None` when there is
 /// neither.
 pub fn humans(status_output: &str) -> Option<u32> {
     let from_summary = status_output.lines().find_map(|line| {
@@ -180,11 +181,11 @@ fn humans_from_table(status_output: &str) -> Option<u32> {
         let cols: Vec<&str> = line.split_whitespace().collect();
         match cols.as_slice() {
             [first, ..] if first.starts_with("#end") => break,
-            [id, time, ..] if id.chars().all(|c| c.is_ascii_digit()) => {
-                // A bot has `BOT` for its time (CS2 1.41) or its address.
-                let bot = time.eq_ignore_ascii_case("BOT")
-                    || cols.get(6).is_some_and(|a| a.eq_ignore_ascii_case("BOT"));
-                if !bot && *time != "[NoChan]" {
+            [id, ..] if id.chars().all(|c| c.is_ascii_digit()) => {
+                // Only the columns before the quoted name: a name can say
+                // anything.
+                let head = line.split('\'').next().unwrap_or("");
+                if head.split_whitespace().any(is_ipv4_port) {
                     count += 1;
                 }
             }
@@ -192,6 +193,20 @@ fn humans_from_table(status_output: &str) -> Option<u32> {
         }
     }
     Some(count)
+}
+
+/// `203.0.113.9:27005`: four octets, a port.
+fn is_ipv4_port(s: &str) -> bool {
+    let Some((ip, port)) = s.split_once(':') else {
+        return false;
+    };
+    let octets: Vec<&str> = ip.split('.').collect();
+    octets.len() == 4
+        && octets
+            .iter()
+            .all(|o| !o.is_empty() && o.len() <= 3 && o.parse::<u8>().is_ok())
+        && !port.is_empty()
+        && port.parse::<u16>().is_ok()
 }
 
 /// Keep the file fresh while no heartbeat writes it (no portal connection,
@@ -255,12 +270,28 @@ players : 2 humans, 1 bots (12 max) (not hibernating) (unreserved)\n\
 65535 [NoChan]    0    0 challenging      0unknown ''\n\
   0     BOT    0    0     active      0 BOT 'Kyle'\n\
   1  00:10    0    0     active      0 BOT 'GOTV'\n\
+  4  12:01    0    0     active      0 loopback 'CSTV'\n\
+  5  12:01    0    0     active      0 0 'SourceTV'\n\
+  6  00:03   80    0 connecting      0 'Named 10.0.0.1:27015'\n\
   2  05:23   31    0     active 786432 203.0.113.9:27005 'Player One'\n\
   3  00:12   58    2     active 786432 198.51.100.4:27005 'BOT fan'\n\
 #end\n";
         assert_eq!(humans(table), Some(2));
         let empty = "  id     time ping loss      state   rate adr name\n#end\n";
         assert_eq!(humans(empty), Some(0));
+        assert!(is_ipv4_port("203.0.113.9:27005"));
+        for not in [
+            "BOT",
+            "loopback",
+            "0",
+            "1.2.3:4",
+            "1.2.3.4",
+            "1.2.3.400:5",
+            "1.2.3.4:",
+            "[::1]:27005",
+        ] {
+            assert!(!is_ipv4_port(not), "{not}");
+        }
         // The summary line wins when there is one.
         assert_eq!(
             humans(&format!("players : 5 humans, 0 bots (10 max)\n{table}")),

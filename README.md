@@ -127,8 +127,9 @@ for 40 s (the portal is unreachable), and at once — with `gamestate`
 match just loaded counts before the next heartbeat. `gamestate` is
 `get5_status`'s (`null` when MatchZy did not answer). `humans` comes from
 CS2's `status`: the `players : N humans, M bots` line (humans only), or,
-without that line, the player rows of its table that are not `BOT` (and not
-the `[NoChan]` placeholder); `null` if neither is there. Whether CS2 counts
+without that line, the player rows of its table whose address is an
+`IPv4:port` (bots, GOTV/CSTV and the `[NoChan]` placeholder have none);
+`null` if neither is there. Whether CS2 counts
 GOTV/SourceTV as a bot (as CS:GO did) or a human has not been checked — see
 the verification list below. The helper reads the file as the agent user,
 like `request.json`, and decides:

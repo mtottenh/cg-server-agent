@@ -38,13 +38,15 @@ pub fn valid(password: &str) -> bool {
 ///
 /// - `sv_password = "abc"` / `"sv_password" = "abc"` — the value is what is
 ///   between the quotes (so it may be empty);
-/// - `sv_password = abc` — the value is the first word;
-/// - `sv_password =` (nothing after it) — empty;
+/// - `sv_password = abc` — one unquoted word, followed by nothing or by
+///   ` ( def. … )`;
+/// - `sv_password =` with nothing after it, or only `( def. … )` — empty;
 ///
-/// with anything after the value ignored (` ( def. "" )`, flags, help text,
-/// more lines). `None` for everything else: no such line, an unterminated
-/// quote, or a value the engine masks (`***PROTECTED***` and the like),
-/// which would otherwise read as a password nobody set.
+/// After a quoted value anything on the line is ignored (` ( def. "" )`,
+/// flags); later lines (help text) always are. `None` for everything else:
+/// no such line, an unterminated quote, an unquoted value followed by
+/// anything but `(`, or a value the engine masks (`***PROTECTED***` and the
+/// like), which would otherwise read as a password nobody set.
 pub fn parse(output: &str) -> Option<String> {
     const NAME: &str = "sv_password";
     for line in output.lines() {
@@ -67,10 +69,17 @@ pub fn parse(output: &str) -> Option<String> {
         let value = if let Some(quoted) = rest.strip_prefix('"') {
             let end = quoted.find('"')?;
             &quoted[..end]
-        } else if rest.is_empty() || rest.starts_with("( def.") {
+        } else if rest.is_empty() || rest.starts_with('(') {
             ""
         } else {
-            rest.split(char::is_whitespace).next().unwrap_or("")
+            // Unquoted: one word, then nothing or the `( def. … )` part.
+            // Anything else (help text, a second word) is not a shape we
+            // know, and a guess would be a confident wrong fingerprint.
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            if !rest[end..].trim_start().is_empty() && !rest[end..].trim_start().starts_with('(') {
+                return None;
+            }
+            &rest[..end]
         };
         if value.contains("***") || value.to_ascii_lowercase().contains("protected") {
             return None;
@@ -133,6 +142,7 @@ mod tests {
             "sv_password = ",
             "sv_password =",
             "sv_password = ( def. \"\" )",
+            "sv_password = (def. \"\")",
         ] {
             assert_eq!(parse(output).as_deref(), Some(""), "{output:?}");
         }
@@ -154,6 +164,9 @@ mod tests {
             "sv_password = ***PROTECTED***",
             "sv_password is protected",
             "mp_warmuptime = 60",
+            "sv_password =  - Server password for entry into multiplayer games",
+            "sv_password = abc def",
+            "sv_password = abc notify",
         ] {
             assert_eq!(parse(output), None, "{output:?}");
         }
